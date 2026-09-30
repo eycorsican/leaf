@@ -9,6 +9,7 @@ use crate::scenario::{Scenario, Tag};
 
 pub mod abi;
 pub mod blackbox;
+pub mod builtin;
 pub mod cleanup;
 pub mod coexist;
 pub mod datagram;
@@ -42,6 +43,7 @@ pub fn all() -> Vec<Scenario> {
         .chain(cleanup::scenarios())
         .chain(interop::scenarios())
         .chain(fetch::scenarios())
+        .chain(builtin::scenarios())
         .collect();
 
     let mut seen = std::collections::BTreeSet::new();
