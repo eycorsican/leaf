@@ -13,6 +13,7 @@ pub mod cleanup;
 pub mod coexist;
 pub mod datagram;
 pub mod differential;
+pub mod fetch;
 pub mod halfclose;
 pub mod hostile;
 pub mod interop;
@@ -40,6 +41,7 @@ pub fn all() -> Vec<Scenario> {
         .chain(shadowsocks::scenarios())
         .chain(cleanup::scenarios())
         .chain(interop::scenarios())
+        .chain(fetch::scenarios())
         .collect();
 
     let mut seen = std::collections::BTreeSet::new();
