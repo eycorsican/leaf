@@ -7,7 +7,7 @@ use std::path::Path;
 use anyhow::Result;
 use regex::Regex;
 
-use crate::config::{common, internal};
+use crate::config::{common, compat, internal};
 
 #[derive(Debug, Default)]
 pub struct Tun {
@@ -173,6 +173,9 @@ pub struct ProxyGroup {
 
     // static
     pub method: Option<String>,
+
+    // standby
+    pub standby: Option<common::StandbyOutboundSettings>,
 }
 
 impl Default for ProxyGroup {
@@ -201,6 +204,7 @@ impl Default for ProxyGroup {
             health_check_success_percentage: None,
             delay_base: None,
             method: None,
+            standby: None,
         }
     }
 }
@@ -453,7 +457,96 @@ where
     None
 }
 
+/// Retired keys of the `standby` line (see [`compat`]):
+/// `("old-key", Retired::Renamed("new-key"))` or `Retired::Dropped`. None yet.
+const STANDBY_RETIRED: compat::RetiredKeys = &[];
+
+/// `true` or `false`; anything else is noted and left unset (the default).
+fn conf_bool(ctx: &str, k: &str, v: &str) -> Option<bool> {
+    match v {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => {
+            compat::bad(
+                ctx,
+                k,
+                &format!("{v:?}"),
+                "the default (want true or false)",
+            );
+            None
+        }
+    }
+}
+
+/// A number; anything else is noted and left unset (the default).
+fn conf_num<T: std::str::FromStr>(ctx: &str, k: &str, v: &str) -> Option<T> {
+    let n = v.parse::<T>().ok();
+    if n.is_none() {
+        compat::bad(ctx, k, &format!("{v:?}"), "the default (want a number)");
+    }
+    n
+}
+
+/// The `key=value` parameters of a `NAME = standby, A, B, ...` group line.
+/// Lenient (see [`compat`]): unknown keys are ignored, bad values defaulted
+/// (here) and out-of-range ones clamped (`common::standby_settings`).
+fn parse_standby_group(group: &ProxyGroup, params: &[String]) -> common::StandbyOutboundSettings {
+    let ctx = &format!("standby [{}]", group.tag);
+    let mut s = common::StandbyOutboundSettings {
+        actors: group.actors.clone(),
+        ..Default::default()
+    };
+    for p in params.iter().filter(|p| p.contains('=')) {
+        let (k, v) = p.split_once('=').unwrap();
+        let v = v.trim();
+        let Some(k) = compat::current(ctx, k.trim(), STANDBY_RETIRED) else {
+            continue;
+        };
+        let k = k.as_str();
+        let secs = |v: &str| {
+            let n = v.parse::<f64>().ok().filter(|x| x.is_finite());
+            if n.is_none() {
+                compat::bad(ctx, k, &format!("{v:?}"), "the default (want seconds)");
+            }
+            n
+        };
+        match k {
+            "stagger" => s.stagger = secs(v),
+            "response-timeout" => s.response_timeout = secs(v),
+            "early-death" => s.early_death = secs(v),
+            "half-life" => s.half_life = secs(v),
+            "stable" => s.stable = secs(v),
+            "discover-stagger" => s.discover_stagger = secs(v),
+            "timeout" => s.timeout = secs(v),
+            "max-parallel" => s.max_parallel = conf_num(ctx, k, v),
+            "down-after" => s.down_after = conf_num(ctx, k, v),
+            "retry-grace" => s.retry_grace = conf_num(ctx, k, v),
+            "probation-share" => s.probation_share = conf_num(ctx, k, v),
+            "state-dir" => s.state_dir = Some(v.to_string()),
+            "retry" => {
+                let (min, max) = v.split_once('-').unwrap_or((v, v));
+                match (min.trim().parse::<u32>(), max.trim().parse::<u32>()) {
+                    (Ok(min), Ok(max)) => {
+                        s.retry_min = Some(min);
+                        s.retry_max = Some(max);
+                    }
+                    _ => compat::bad(
+                        ctx,
+                        k,
+                        &format!("{v:?}"),
+                        "the default (want MIN-MAX seconds)",
+                    ),
+                }
+            }
+            "shuffle" => s.shuffle = conf_bool(ctx, k, v),
+            _ => compat::unknown(ctx, k),
+        }
+    }
+    s
+}
+
 pub fn from_lines(lines: Vec<io::Result<String>>) -> Result<Config> {
+    compat::begin();
     let certificates = get_certificate_sections(lines.iter());
     let ech_configs = get_ech_sections(lines.iter());
     let env_lines = get_lines_by_section("Env", lines.iter());
@@ -791,6 +884,12 @@ pub fn from_lines(lines: Vec<io::Result<String>>) -> Result<Config> {
             continue;
         }
         group.actors = Some(actors);
+
+        if group.protocol == "standby" {
+            group.standby = Some(parse_standby_group(&group, params));
+            proxy_groups.push(group);
+            continue;
+        }
 
         for param in params {
             if param.contains('=') {
@@ -1488,6 +1587,14 @@ pub fn to_common(conf: &Config) -> Result<common::Config> {
                                 cache_size: ext_proxy_group.cache_size,
                                 cache_timeout: ext_proxy_group.cache_timeout,
                             }),
+                        },
+                    });
+                }
+                "standby" => {
+                    outbounds.push(common::Outbound {
+                        tag: Some(ext_proxy_group.tag.clone()),
+                        settings: common::OutboundSettings::Standby {
+                            settings: ext_proxy_group.standby.clone(),
                         },
                     });
                 }

@@ -72,6 +72,8 @@ pub mod select;
 pub mod shadowsocks;
 #[cfg(any(feature = "inbound-socks", feature = "outbound-socks"))]
 pub mod socks;
+#[cfg(feature = "outbound-standby")]
+pub mod standby;
 #[cfg(feature = "outbound-static")]
 pub mod r#static;
 #[cfg(feature = "outbound-tls")]
