@@ -19,6 +19,115 @@ pub type SyncStatManager = Arc<RwLock<StatManager>>;
 /// Cumulative (sent, recvd) bytes of finished sessions, keyed by outbound tag.
 pub type OutboundTotals = Arc<std::sync::Mutex<HashMap<String, (u64, u64)>>>;
 
+/// Per-host activity: sessions seen, bytes of finished sessions and the
+/// outbound most recently chosen for the host.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HostStat {
+    pub count: u64,
+    pub sent: u64,
+    pub recvd: u64,
+    pub outbound: String,
+    pub last_seen: u32,
+    /// Destination IPs seen for this host, most recent first (at most `MAX_HOST_IPS`).
+    pub ips: Vec<String>,
+    /// Destination ports seen for this host, most recent first (at most `MAX_HOST_PORTS`).
+    pub ports: Vec<u16>,
+    /// Sessions whose outbound connection failed (not included in `count`).
+    pub failed: u64,
+}
+
+/// Number of destination ports remembered per host.
+pub const MAX_HOST_PORTS: usize = 8;
+
+fn remember_port(ports: &mut Vec<u16>, sess: &Session) {
+    let port = sess.destination.port();
+    if port == 0 {
+        return;
+    }
+    if let Some(pos) = ports.iter().position(|x| *x == port) {
+        ports.remove(pos);
+    }
+    ports.insert(0, port);
+    ports.truncate(MAX_HOST_PORTS);
+}
+
+/// Number of destination IPs remembered per host.
+pub const MAX_HOST_IPS: usize = 8;
+
+fn remember_ip(ips: &mut Vec<String>, sess: &Session) {
+    if let SocksAddr::Ip(addr) = &sess.destination {
+        let ip = addr.ip().to_string();
+        if let Some(pos) = ips.iter().position(|x| *x == ip) {
+            ips.remove(pos);
+        }
+        ips.insert(0, ip);
+        ips.truncate(MAX_HOST_IPS);
+    }
+}
+
+pub type HostStats = Arc<std::sync::Mutex<HashMap<String, HostStat>>>;
+
+/// Upper bound on tracked hosts; when reached, the least recently seen
+/// `HOST_STATS_EVICT_BATCH` hosts are evicted together.
+pub const MAX_HOST_STATS: usize = 2000;
+
+/// Hosts evicted at once when the table is full, so the O(n) pass to find the
+/// least recently seen hosts runs once per batch rather than once per new host.
+pub const HOST_STATS_EVICT_BATCH: usize = MAX_HOST_STATS / 10;
+
+/// Drops the `n` least recently seen hosts.
+fn evict_oldest_hosts(hosts: &mut HashMap<String, HostStat>, n: usize) {
+    if n == 0 || hosts.is_empty() {
+        return;
+    }
+    if n >= hosts.len() {
+        hosts.clear();
+        return;
+    }
+    let mut ages: Vec<(u32, &String)> = hosts.iter().map(|(k, h)| (h.last_seen, k)).collect();
+    ages.select_nth_unstable_by_key(n - 1, |(ts, _)| *ts);
+    let victims: Vec<String> = ages[..n].iter().map(|(_, k)| (*k).clone()).collect();
+    for k in victims {
+        hosts.remove(&k);
+    }
+}
+
+/// A session start, kept in a bounded ring so clients can correlate hosts by time.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HostEvent {
+    /// Monotonic sequence number, starting at 1.
+    pub seq: u64,
+    /// Unix time in milliseconds.
+    pub ts_ms: u64,
+    pub host: String,
+    pub outbound: String,
+}
+
+#[derive(Debug, Default)]
+pub struct HostEventLog {
+    pub events: VecDeque<HostEvent>,
+    pub next_seq: u64,
+}
+
+pub type HostEvents = Arc<std::sync::Mutex<HostEventLog>>;
+
+/// Number of session-start events retained.
+pub const MAX_HOST_EVENTS: usize = 20000;
+
+/// The name a session is reported under: the requested domain, else a sniffed
+/// domain (TLS, HTTP, DNS), else the destination IP.
+pub fn host_key(sess: &Session) -> String {
+    if let SocksAddr::Domain(domain, _) = &sess.destination {
+        return domain.clone();
+    }
+    sess.tls_sniffed_domain
+        .as_ref()
+        .or(sess.http_sniffed_domain.as_ref())
+        .or(sess.dns_sniffed_domain.as_ref())
+        .cloned()
+        .unwrap_or_else(|| sess.destination.host())
+}
+
 pub struct Stream {
     pub inner: AnyStream,
     pub bytes_recvd: Arc<AtomicU64>,
@@ -191,6 +300,9 @@ pub struct Counter {
     pub last_peer_active: Arc<AtomicU32>,
     pub logged: Arc<AtomicBool>,
     pub totals: OutboundTotals,
+    pub hosts: HostStats,
+    /// The host this session is counted under; `None` when host stats are off.
+    pub host: Option<String>,
 }
 
 impl Counter {
@@ -230,6 +342,14 @@ impl Counter {
                     totals.insert(self.sess.outbound_tag.clone(), (sent, recvd));
                 }
             }
+            if let Some(host) = &self.host {
+                if let Ok(mut hosts) = self.hosts.lock() {
+                    if let Some(h) = hosts.get_mut(host) {
+                        h.sent += sent;
+                        h.recvd += recvd;
+                    }
+                }
+            }
             let _g = self.sess.span.enter();
             debug!(
                 "session end out={} dst={} tx={} rx={}",
@@ -263,6 +383,10 @@ pub struct StatManager {
     pub tx: mpsc::UnboundedSender<u64>,
     pub rx: Option<mpsc::UnboundedReceiver<u64>>,
     pub outbound_totals: OutboundTotals,
+    pub host_stats: HostStats,
+    pub host_events: HostEvents,
+    /// Whether per-host stats and events are recorded (`HOST_STATS`).
+    pub host_stats_enabled: bool,
 }
 
 impl Default for StatManager {
@@ -276,6 +400,12 @@ impl Default for StatManager {
             tx,
             rx: Some(rx),
             outbound_totals: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            host_stats: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            host_events: Arc::new(std::sync::Mutex::new(HostEventLog {
+                events: VecDeque::new(),
+                next_seq: 1,
+            })),
+            host_stats_enabled: *option::HOST_STATS,
         }
     }
 }
@@ -372,6 +502,7 @@ impl StatManager {
         let last_peer_active = Arc::new(AtomicU32::new(ts));
         let id = self.next_id;
         self.next_id += 1;
+        let host = self.record_host(&sess);
         self.counters.insert(
             id,
             Counter {
@@ -385,6 +516,8 @@ impl StatManager {
                 last_peer_active: last_peer_active.clone(),
                 logged,
                 totals: self.outbound_totals.clone(),
+                hosts: self.host_stats.clone(),
+                host,
             },
         );
         Box::new(Stream {
@@ -409,6 +542,7 @@ impl StatManager {
         let last_peer_active = Arc::new(AtomicU32::new(ts));
         let id = self.next_id;
         self.next_id += 1;
+        let host = self.record_host(&sess);
         self.counters.insert(
             id,
             Counter {
@@ -422,6 +556,8 @@ impl StatManager {
                 last_peer_active: last_peer_active.clone(),
                 logged,
                 totals: self.outbound_totals.clone(),
+                hosts: self.host_stats.clone(),
+                host,
             },
         );
         Box::new(Stream {
@@ -450,6 +586,7 @@ impl StatManager {
         let last_peer_active = Arc::new(AtomicU32::new(ts));
         let id = self.next_id;
         self.next_id += 1;
+        let host = self.record_host(&sess);
         self.counters.insert(
             id,
             Counter {
@@ -463,6 +600,8 @@ impl StatManager {
                 last_peer_active: last_peer_active.clone(),
                 logged,
                 totals: self.outbound_totals.clone(),
+                hosts: self.host_stats.clone(),
+                host,
             },
         );
         Box::new(Datagram {
@@ -504,6 +643,121 @@ impl StatManager {
         let mut v: Vec<_> = map.into_iter().map(|(k, (s, r))| (k, s, r)).collect();
         v.sort_by(|a, b| a.0.cmp(&b.0));
         v
+    }
+
+    /// Counts a session whose outbound connection failed, so hosts that never
+    /// connected (e.g. blocked direct destinations) still show up.
+    pub fn record_failed_session(&self, sess: &Session) {
+        self.record_host_inner(sess, true);
+    }
+
+    /// Counts a new session for its host and remembers the chosen outbound.
+    fn record_host(&self, sess: &Session) -> Option<String> {
+        self.record_host_inner(sess, false)
+    }
+
+    fn record_host_inner(&self, sess: &Session, failed: bool) -> Option<String> {
+        if !self.host_stats_enabled {
+            return None;
+        }
+        let host = host_key(sess);
+        if let Ok(mut log) = self.host_events.lock() {
+            let seq = log.next_seq;
+            log.next_seq += 1;
+            if log.events.len() >= MAX_HOST_EVENTS {
+                log.events.pop_front();
+            }
+            let ts_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            log.events.push_back(HostEvent {
+                seq,
+                ts_ms,
+                host: host.clone(),
+                outbound: sess.outbound_tag.clone(),
+            });
+        }
+        if let Ok(mut hosts) = self.host_stats.lock() {
+            let now = get_unix_timestamp();
+            if let Some(h) = hosts.get_mut(&host) {
+                if failed {
+                    h.failed += 1;
+                } else {
+                    h.count += 1;
+                }
+                h.last_seen = now;
+                if h.outbound != sess.outbound_tag {
+                    h.outbound = sess.outbound_tag.clone();
+                }
+                remember_ip(&mut h.ips, sess);
+                remember_port(&mut h.ports, sess);
+            } else {
+                if hosts.len() >= MAX_HOST_STATS {
+                    evict_oldest_hosts(&mut hosts, HOST_STATS_EVICT_BATCH);
+                }
+                let mut ips = Vec::new();
+                remember_ip(&mut ips, sess);
+                let mut ports = Vec::new();
+                remember_port(&mut ports, sess);
+                hosts.insert(
+                    host.clone(),
+                    HostStat {
+                        count: if failed { 0 } else { 1 },
+                        failed: if failed { 1 } else { 0 },
+                        sent: 0,
+                        recvd: 0,
+                        outbound: sess.outbound_tag.clone(),
+                        last_seen: now,
+                        ips,
+                        ports,
+                    },
+                );
+            }
+        }
+        Some(host)
+    }
+
+    /// Per-host activity since start (or the last reset), including the
+    /// current bytes of live sessions.
+    pub fn host_stats(&self) -> Vec<(String, HostStat)> {
+        let mut map: HashMap<String, HostStat> = self
+            .host_stats
+            .lock()
+            .map(|h| h.clone())
+            .unwrap_or_default();
+        for c in self.counters.values() {
+            if c.logged.load(Ordering::Relaxed) {
+                continue;
+            }
+            let Some(host) = &c.host else { continue };
+            if let Some(h) = map.get_mut(host) {
+                h.sent += c.bytes_sent();
+                h.recvd += c.bytes_recvd();
+            }
+        }
+        map.into_iter().collect()
+    }
+
+    /// Session-start events with a sequence number greater than `since`, and the
+    /// latest sequence number issued (0 if none yet).
+    pub fn host_events_since(&self, since: u64) -> (Vec<HostEvent>, u64) {
+        let Ok(log) = self.host_events.lock() else {
+            return (Vec::new(), 0);
+        };
+        // Events are ordered by seq; skip the ones already seen.
+        let start = log.events.partition_point(|e| e.seq <= since);
+        (
+            log.events.iter().skip(start).cloned().collect(),
+            log.next_seq - 1,
+        )
+    }
+
+    /// Forgets all per-host activity.
+    pub fn reset_host_stats(&self) {
+        if let Ok(mut hosts) = self.host_stats.lock() {
+            hosts.clear();
+        }
     }
 
     pub fn since_last_peer_active(&self, outbound_tag: &str) -> Option<u32> {
@@ -712,5 +966,161 @@ mod tests {
         drop(closed);
         assert_eq!(sm.outbound_traffic(), before);
         drop((d1, d2));
+    }
+
+    fn host_stats_manager() -> StatManager {
+        let mut sm = StatManager::new();
+        sm.host_stats_enabled = true;
+        sm
+    }
+
+    fn host_session(host: &str) -> Session {
+        Session {
+            outbound_tag: "Direct".to_string(),
+            destination: SocksAddr::try_from((host.to_string(), 443)).unwrap(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn host_stats_off_records_nothing() {
+        let mut sm = StatManager::new();
+        sm.host_stats_enabled = false;
+        let d = sm.stat_outbound_datagram(Box::new(MockOutboundDatagram), host_session("a.com"));
+        sm.record_failed_session(&host_session("b.com"));
+        assert!(sm.host_stats().is_empty());
+        assert_eq!(sm.host_events_since(0), (Vec::new(), 0));
+        assert!(sm.counters.values().all(|c| c.host.is_none()));
+        drop(d);
+    }
+
+    #[test]
+    fn host_stats_evict_least_recently_seen_in_a_batch() {
+        let sm = host_stats_manager();
+        for i in 0..MAX_HOST_STATS {
+            sm.record_failed_session(&host_session(&format!("h{}.com", i)));
+        }
+        // Make h0..h(BATCH-1) the oldest and everything else newer.
+        {
+            let mut hosts = sm.host_stats.lock().unwrap();
+            for (k, h) in hosts.iter_mut() {
+                let i: usize = k[1..k.len() - 4].parse().unwrap();
+                h.last_seen = if i < HOST_STATS_EVICT_BATCH {
+                    1
+                } else {
+                    1000 + i as u32
+                };
+            }
+        }
+        sm.record_failed_session(&host_session("new.com"));
+        let hosts = sm.host_stats.lock().unwrap();
+        assert_eq!(hosts.len(), MAX_HOST_STATS - HOST_STATS_EVICT_BATCH + 1);
+        assert!(hosts.contains_key("new.com"));
+        assert!((0..HOST_STATS_EVICT_BATCH).all(|i| !hosts.contains_key(&format!("h{}.com", i))));
+        assert!(hosts.contains_key(&format!("h{}.com", HOST_STATS_EVICT_BATCH)));
+    }
+
+    #[test]
+    fn host_stats_count_sessions_and_bytes_per_host() {
+        let mut sm = host_stats_manager();
+        let mk = |host: &str, out: &str| Session {
+            outbound_tag: out.to_string(),
+            destination: SocksAddr::try_from((host.to_string(), 443)).unwrap(),
+            ..Default::default()
+        };
+        let a1 = sm.stat_outbound_datagram(Box::new(MockOutboundDatagram), mk("a.com", "Direct"));
+        let a2 = sm.stat_outbound_datagram(Box::new(MockOutboundDatagram), mk("a.com", "Proxy"));
+        let b = sm.stat_outbound_datagram(Box::new(MockOutboundDatagram), mk("1.2.3.4", "Proxy"));
+        for c in sm.counters.values() {
+            c.bytes_sent.store(1, Ordering::Relaxed);
+            c.bytes_recvd.store(10, Ordering::Relaxed);
+        }
+        let stats: HashMap<_, _> = sm.host_stats().into_iter().collect();
+        let a = &stats["a.com"];
+        assert_eq!(
+            (a.count, a.sent, a.recvd, a.outbound.as_str()),
+            (2, 2, 20, "Proxy")
+        );
+        assert_eq!(stats["1.2.3.4"].count, 1);
+
+        // Finished sessions keep their bytes, exactly once.
+        let ids: Vec<_> = sm.counters.keys().copied().collect();
+        for id in ids {
+            let c = sm.counters.remove(&id).unwrap();
+            c.log_session_end();
+            c.log_session_end();
+        }
+        let after: HashMap<_, _> = sm.host_stats().into_iter().collect();
+        assert_eq!(after, stats);
+
+        sm.reset_host_stats();
+        assert!(sm.host_stats().is_empty());
+        drop((a1, a2, b));
+    }
+
+    #[test]
+    fn host_events_are_sequenced_and_bounded() {
+        let mut sm = host_stats_manager();
+        let mut keep = Vec::new();
+        for i in 0..(MAX_HOST_EVENTS + 5) {
+            let sess = Session {
+                outbound_tag: "Direct".to_string(),
+                destination: SocksAddr::try_from((format!("h{}.com", i % 7), 443)).unwrap(),
+                ..Default::default()
+            };
+            keep.push(sm.stat_outbound_datagram(Box::new(MockOutboundDatagram), sess));
+        }
+        let (all, latest) = sm.host_events_since(0);
+        assert_eq!(latest, (MAX_HOST_EVENTS + 5) as u64);
+        assert_eq!(all.len(), MAX_HOST_EVENTS);
+        assert_eq!(all.first().unwrap().seq, 6);
+        let (tail, _) = sm.host_events_since(latest - 3);
+        assert_eq!(
+            tail.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![latest - 2, latest - 1, latest]
+        );
+        assert!(sm.host_events_since(latest).0.is_empty());
+        drop(keep);
+    }
+
+    #[test]
+    fn host_stats_remember_destination_ips_under_sniffed_domain() {
+        let mut sm = host_stats_manager();
+        let mut keep = Vec::new();
+        for ip in ["18.136.169.56", "18.136.169.57", "18.136.169.56"] {
+            let sess = Session {
+                outbound_tag: "Direct".to_string(),
+                destination: SocksAddr::from(SocketAddr::new(ip.parse().unwrap(), 443)),
+                dns_sniffed_domain: Some("app.slack.com".to_string()),
+                ..Default::default()
+            };
+            keep.push(sm.stat_outbound_datagram(Box::new(MockOutboundDatagram), sess));
+        }
+        let stats: HashMap<_, _> = sm.host_stats().into_iter().collect();
+        let h = &stats["app.slack.com"];
+        assert_eq!(h.count, 3);
+        assert_eq!(h.ips, vec!["18.136.169.56", "18.136.169.57"]);
+        assert_eq!(h.ports, vec![443]);
+        assert_eq!(h.failed, 0);
+        drop(keep);
+    }
+
+    #[test]
+    fn host_stats_count_failed_sessions() {
+        let sm = host_stats_manager();
+        let sess = Session {
+            outbound_tag: "Direct".to_string(),
+            destination: SocksAddr::try_from(("blocked.example".to_string(), 443)).unwrap(),
+            ..Default::default()
+        };
+        sm.record_failed_session(&sess);
+        sm.record_failed_session(&sess);
+        let stats: HashMap<_, _> = sm.host_stats().into_iter().collect();
+        let h = &stats["blocked.example"];
+        assert_eq!((h.count, h.failed), (0, 2));
+        assert_eq!(h.outbound, "Direct");
+        assert_eq!(h.ports, vec![443]);
+        let keep: Vec<()> = Vec::new();
+        drop(keep);
     }
 }

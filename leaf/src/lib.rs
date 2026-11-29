@@ -207,6 +207,19 @@ impl RuntimeManager {
         self.stat_manager.read().await.outbound_traffic()
     }
 
+    /// Per-host activity since start (or the last reset).
+    pub async fn get_host_stats(&self) -> Vec<(String, app::stat_manager::HostStat)> {
+        self.stat_manager.read().await.host_stats()
+    }
+
+    /// Session-start events after `since`, plus the latest sequence number.
+    pub async fn get_host_events_since(
+        &self,
+        since: u64,
+    ) -> (Vec<app::stat_manager::HostEvent>, u64) {
+        self.stat_manager.read().await.host_events_since(since)
+    }
+
     /// Get the last peer active time (in seconds) for an outbound
     pub async fn get_outbound_last_peer_active(
         &self,

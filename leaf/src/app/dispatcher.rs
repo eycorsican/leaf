@@ -89,6 +89,16 @@ impl OutboundDatagram for HealthcheckUdpDatagram {
 fn log_request(sess: &Session, outbound_tag: &str, handshake_time: Option<u128>) {
     let hs = handshake_time.map_or("failed".to_string(), |hs| format!("{}ms", hs));
     let network = sess.network.to_string();
+    // When the destination is an IP, also show the domain the route was picked for (sniffed
+    // from TLS / HTTP / DNS), so IP-only log lines can be traced back to a host.
+    let sniffed = if sess.destination.is_domain() {
+        String::new()
+    } else {
+        match sess.destination_for_routing() {
+            Ok(d) if d.is_domain() => format!(" sniffed={}", d.host()),
+            _ => String::new(),
+        }
+    };
 
     #[cfg(feature = "rule-process-name")]
     {
@@ -103,7 +113,7 @@ fn log_request(sess: &Session, outbound_tag: &str, handshake_time: Option<u128>)
             })
             .unwrap_or("");
         info!(
-            "handled process={} src={} proto={} in={} out={} connect={} dst={}",
+            "handled process={} src={} proto={} in={} out={} connect={} dst={}{}",
             process_name,
             sess.forwarded_source.unwrap_or_else(|| sess.source.ip()),
             network,
@@ -111,19 +121,21 @@ fn log_request(sess: &Session, outbound_tag: &str, handshake_time: Option<u128>)
             outbound_tag,
             hs,
             &sess.destination,
+            sniffed,
         );
     }
 
     #[cfg(not(feature = "rule-process-name"))]
     {
         info!(
-            "handled src={} proto={} in={} out={} connect={} dst={}",
+            "handled src={} proto={} in={} out={} connect={} dst={}{}",
             sess.forwarded_source.unwrap_or_else(|| sess.source.ip()),
             network,
             &sess.inbound_tag,
             outbound_tag,
             hs,
             &sess.destination,
+            sniffed,
         );
     }
 }
@@ -287,6 +299,7 @@ impl Dispatcher {
                         e
                     );
                     log_request(&sess, h.tag(), None);
+                    self.stat_manager.read().await.record_failed_session(&sess);
                     return;
                 }
             };
@@ -344,6 +357,7 @@ impl Dispatcher {
             Err(e) => {
                 debug!("outbound handle err={}", e);
                 log_request(&sess, h.tag(), None);
+                self.stat_manager.read().await.record_failed_session(&sess);
             }
         }
     }
@@ -448,7 +462,14 @@ impl Dispatcher {
 
         debug!("connect datagram outbound={}", h.tag());
         let transport =
-            crate::proxy::connect_datagram_outbound(&sess, self.dns_client.clone(), &h).await?;
+            match crate::proxy::connect_datagram_outbound(&sess, self.dns_client.clone(), &h).await
+            {
+                Ok(t) => t,
+                Err(e) => {
+                    self.stat_manager.read().await.record_failed_session(&sess);
+                    return Err(e);
+                }
+            };
 
         match h.datagram()?.handle(&sess, transport).await {
             Ok(mut d) => {
@@ -473,6 +494,7 @@ impl Dispatcher {
             Err(e) => {
                 debug!("outbound handle err={}", e);
                 log_request(&sess, h.tag(), None);
+                self.stat_manager.read().await.record_failed_session(&sess);
                 Err(e)
             }
         }

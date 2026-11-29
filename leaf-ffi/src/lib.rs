@@ -412,3 +412,128 @@ pub unsafe extern "C" fn leaf_get_outbound_traffic(
     }
     ERR_OK
 }
+
+/// Reports per-host activity since start (or the last reset).
+///
+/// The callback is invoked once per host. The host is the requested domain,
+/// else a sniffed domain, else the destination IP; `outbound` is the outbound
+/// most recently chosen for it. At most 2000 hosts are tracked.
+///
+/// Host stats are recorded only when the `HOST_STATS` environment variable is
+/// set to true before leaf starts; otherwise nothing is reported.
+///
+/// @param rt_id The ID of the leaf instance.
+/// @param context User-provided context pointer passed back to the callback.
+/// @param callback Arguments: host, outbound, ips (comma-separated destination
+///                 IPs, most recent first), ports (comma-separated destination
+///                 ports, most recent first), sessions, failed sessions,
+///                 bytes_sent, bytes_recvd, last_seen (unix seconds), context.
+/// @return Returns ERR_OK on success.
+#[no_mangle]
+pub unsafe extern "C" fn leaf_get_host_stats(
+    rt_id: u16,
+    context: *mut std::ffi::c_void,
+    callback: extern "C" fn(
+        *const c_char,
+        *const c_char,
+        *const c_char,
+        *const c_char,
+        u64,
+        u64,
+        u64,
+        u64,
+        u32,
+        *mut std::ffi::c_void,
+    ),
+) -> i32 {
+    let manager = leaf::RUNTIME_MANAGER.lock().unwrap().get(&rt_id).cloned();
+    let Some(m) = manager else {
+        return to_errno(leaf::Error::RuntimeManager);
+    };
+    let stats = m.stat_manager().blocking_read().host_stats();
+    for (host, h) in stats {
+        if let (Ok(host), Ok(outbound), Ok(ips), Ok(ports)) = (
+            std::ffi::CString::new(host),
+            std::ffi::CString::new(h.outbound),
+            std::ffi::CString::new(h.ips.join(",")),
+            std::ffi::CString::new(
+                h.ports
+                    .iter()
+                    .map(|p| p.to_string())
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ),
+        ) {
+            callback(
+                host.as_ptr(),
+                outbound.as_ptr(),
+                ips.as_ptr(),
+                ports.as_ptr(),
+                h.count,
+                h.failed,
+                h.sent,
+                h.recvd,
+                h.last_seen,
+                context,
+            );
+        }
+    }
+    ERR_OK
+}
+
+/// Clears per-host activity.
+///
+/// @param rt_id The ID of the leaf instance.
+/// @return Returns ERR_OK on success.
+#[no_mangle]
+pub extern "C" fn leaf_reset_host_stats(rt_id: u16) -> i32 {
+    let manager = leaf::RUNTIME_MANAGER.lock().unwrap().get(&rt_id).cloned();
+    let Some(m) = manager else {
+        return to_errno(leaf::Error::RuntimeManager);
+    };
+    m.stat_manager().blocking_read().reset_host_stats();
+    ERR_OK
+}
+
+/// Reports session-start events (host, outbound, time) newer than `since_seq`.
+///
+/// Events are kept in a ring of the most recent 20000 sessions; clients can use
+/// them to correlate hosts accessed together. Sequence numbers start at 1 and
+/// restart when leaf restarts.
+/// Recorded only when `HOST_STATS` is enabled, as for `leaf_get_host_stats`.
+///
+/// @param rt_id The ID of the leaf instance.
+/// @param since_seq Only events with a greater sequence number are reported.
+/// @param latest_seq If not null, receives the latest sequence number issued.
+/// @param context User-provided context pointer passed back to the callback.
+/// @param callback Arguments: seq, unix time in ms, host, outbound, context.
+/// @return Returns ERR_OK on success.
+#[no_mangle]
+pub unsafe extern "C" fn leaf_get_host_events(
+    rt_id: u16,
+    since_seq: u64,
+    latest_seq: *mut u64,
+    context: *mut std::ffi::c_void,
+    callback: extern "C" fn(u64, u64, *const c_char, *const c_char, *mut std::ffi::c_void),
+) -> i32 {
+    let manager = leaf::RUNTIME_MANAGER.lock().unwrap().get(&rt_id).cloned();
+    let Some(m) = manager else {
+        return to_errno(leaf::Error::RuntimeManager);
+    };
+    let (events, latest) = m
+        .stat_manager()
+        .blocking_read()
+        .host_events_since(since_seq);
+    if !latest_seq.is_null() {
+        unsafe { *latest_seq = latest };
+    }
+    for e in events {
+        if let (Ok(host), Ok(outbound)) = (
+            std::ffi::CString::new(e.host),
+            std::ffi::CString::new(e.outbound),
+        ) {
+            callback(e.seq, e.ts_ms, host.as_ptr(), outbound.as_ptr(), context);
+        }
+    }
+    ERR_OK
+}

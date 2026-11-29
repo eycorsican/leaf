@@ -90,6 +90,14 @@ lazy_static! {
         get_env_var_or("MAX_RECENT_CONNECTIONS", 0)
     };
 
+    /// Track per-host activity (sessions, traffic, destination IPs and ports)
+    /// and a ring of recent session-start events, as reported by
+    /// `leaf_get_host_stats` / `leaf_get_host_events`. Meant for clients; off by
+    /// default so servers don't pay for it.
+    pub static ref HOST_STATS: bool = {
+        get_env_bool("HOST_STATS", false)
+    };
+
     pub static ref HTTP_USER_AGENT: String = {
         get_env_var_or_else(
             "HTTP_USER_AGENT",
