@@ -16,6 +16,9 @@ use crate::{option, proxy::*, session::*};
 
 pub type SyncStatManager = Arc<RwLock<StatManager>>;
 
+/// Cumulative (sent, recvd) bytes of finished sessions, keyed by outbound tag.
+pub type OutboundTotals = Arc<std::sync::Mutex<HashMap<String, (u64, u64)>>>;
+
 pub struct Stream {
     pub inner: AnyStream,
     pub bytes_recvd: Arc<AtomicU64>,
@@ -187,6 +190,7 @@ pub struct Counter {
     pub send_completed: Arc<AtomicBool>,
     pub last_peer_active: Arc<AtomicU32>,
     pub logged: Arc<AtomicBool>,
+    pub totals: OutboundTotals,
 }
 
 impl Counter {
@@ -216,6 +220,16 @@ impl Counter {
 
     pub fn log_session_end(&self) {
         if !self.logged.swap(true, Ordering::Relaxed) {
+            let (sent, recvd) = (self.bytes_sent(), self.bytes_recvd());
+            if let Ok(mut totals) = self.totals.lock() {
+                // Only allocate the key the first time an outbound tag is seen.
+                if let Some(e) = totals.get_mut(&self.sess.outbound_tag) {
+                    e.0 += sent;
+                    e.1 += recvd;
+                } else {
+                    totals.insert(self.sess.outbound_tag.clone(), (sent, recvd));
+                }
+            }
             let _g = self.sess.span.enter();
             debug!(
                 "session end out={} dst={} tx={} rx={}",
@@ -248,6 +262,7 @@ pub struct StatManager {
     pub next_id: u64,
     pub tx: mpsc::UnboundedSender<u64>,
     pub rx: Option<mpsc::UnboundedReceiver<u64>>,
+    pub outbound_totals: OutboundTotals,
 }
 
 impl Default for StatManager {
@@ -260,6 +275,7 @@ impl Default for StatManager {
             next_id: 1,
             tx,
             rx: Some(rx),
+            outbound_totals: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 }
@@ -368,6 +384,7 @@ impl StatManager {
                 send_completed: send_completed.clone(),
                 last_peer_active: last_peer_active.clone(),
                 logged,
+                totals: self.outbound_totals.clone(),
             },
         );
         Box::new(Stream {
@@ -404,6 +421,7 @@ impl StatManager {
                 send_completed: send_completed.clone(),
                 last_peer_active: last_peer_active.clone(),
                 logged,
+                totals: self.outbound_totals.clone(),
             },
         );
         Box::new(Stream {
@@ -444,6 +462,7 @@ impl StatManager {
                 send_completed: send_completed.clone(),
                 last_peer_active: last_peer_active.clone(),
                 logged,
+                totals: self.outbound_totals.clone(),
             },
         );
         Box::new(Datagram {
@@ -464,6 +483,27 @@ impl StatManager {
             .filter(|counter| counter.sess.outbound_tag == outbound_tag)
             .map(|counter| counter.last_peer_active())
             .max()
+    }
+
+    /// Per-outbound traffic since start: (tag, bytes_sent, bytes_recvd),
+    /// including finished sessions and the current bytes of live ones.
+    pub fn outbound_traffic(&self) -> Vec<(String, u64, u64)> {
+        let mut map: HashMap<String, (u64, u64)> = self
+            .outbound_totals
+            .lock()
+            .map(|t| t.clone())
+            .unwrap_or_default();
+        for c in self.counters.values() {
+            if c.logged.load(Ordering::Relaxed) {
+                continue;
+            }
+            let e = map.entry(c.sess.outbound_tag.clone()).or_insert((0, 0));
+            e.0 += c.bytes_sent();
+            e.1 += c.bytes_recvd();
+        }
+        let mut v: Vec<_> = map.into_iter().map(|(k, (s, r))| (k, s, r)).collect();
+        v.sort_by(|a, b| a.0.cmp(&b.0));
+        v
     }
 
     pub fn since_last_peer_active(&self, outbound_tag: &str) -> Option<u32> {
@@ -648,5 +688,29 @@ mod tests {
             .try_recv()
             .expect("unsplit datagram drop should enqueue cleanup");
         assert_eq!(id, 1);
+    }
+
+    #[test]
+    fn outbound_traffic_counts_closed_and_live_sessions() {
+        let mut sm = StatManager::new();
+        let mk = |tag: &str| Session {
+            outbound_tag: tag.to_string(),
+            ..Default::default()
+        };
+        let d1 = sm.stat_outbound_datagram(Box::new(MockOutboundDatagram), mk("Direct"));
+        let d2 = sm.stat_outbound_datagram(Box::new(MockOutboundDatagram), mk("Proxy"));
+        for (i, c) in sm.counters.values().enumerate() {
+            c.bytes_sent.store(10 * (i as u64 + 1), Ordering::Relaxed);
+            c.bytes_recvd.store(100 * (i as u64 + 1), Ordering::Relaxed);
+        }
+        let before = sm.outbound_traffic();
+        // Close one session; its bytes must move into the totals exactly once.
+        let id = *sm.counters.keys().next().unwrap();
+        let closed = sm.counters.remove(&id).unwrap();
+        closed.log_session_end();
+        closed.log_session_end();
+        drop(closed);
+        assert_eq!(sm.outbound_traffic(), before);
+        drop((d1, d2));
     }
 }
