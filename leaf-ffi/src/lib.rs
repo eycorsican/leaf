@@ -382,3 +382,33 @@ pub unsafe extern "C" fn leaf_get_since_last_active(
         Err(e) => to_errno(e),
     }
 }
+
+/// Reports per-outbound traffic since start.
+///
+/// The callback is invoked once per outbound tag with the cumulative number of
+/// bytes sent (upload) and received (download), including live sessions.
+///
+/// @param rt_id The ID of the leaf instance.
+/// @param context User-provided context pointer passed back to the callback.
+/// @param callback Arguments: tag, bytes_sent, bytes_recvd, context.
+/// @return Returns ERR_OK on success.
+#[no_mangle]
+pub unsafe extern "C" fn leaf_get_outbound_traffic(
+    rt_id: u16,
+    context: *mut std::ffi::c_void,
+    callback: extern "C" fn(*const c_char, u64, u64, *mut std::ffi::c_void),
+) -> i32 {
+    let manager = leaf::RUNTIME_MANAGER.lock().unwrap().get(&rt_id).cloned();
+    let Some(m) = manager else {
+        return to_errno(leaf::Error::RuntimeManager);
+    };
+    // Called from a non-async thread (e.g. the tunnel provider), so take the
+    // lock synchronously instead of spinning up a tokio runtime per call.
+    let stats = m.stat_manager().blocking_read().outbound_traffic();
+    for (tag, sent, recvd) in stats {
+        if let Ok(tag) = std::ffi::CString::new(tag) {
+            callback(tag.as_ptr(), sent, recvd, context);
+        }
+    }
+    ERR_OK
+}

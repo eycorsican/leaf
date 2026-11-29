@@ -202,6 +202,11 @@ impl RuntimeManager {
         Err(Error::Config(anyhow!("selector {} not found", outbound)))
     }
 
+    /// Per-outbound traffic since start: (tag, bytes_sent, bytes_recvd).
+    pub async fn get_outbound_traffic(&self) -> Vec<(String, u64, u64)> {
+        self.stat_manager.read().await.outbound_traffic()
+    }
+
     /// Get the last peer active time (in seconds) for an outbound
     pub async fn get_outbound_last_peer_active(
         &self,
