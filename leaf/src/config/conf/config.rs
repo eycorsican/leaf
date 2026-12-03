@@ -167,6 +167,8 @@ pub struct ProxyGroup {
     pub health_check_wait: Option<bool>,
     pub health_check_attempts: Option<u32>,
     pub health_check_success_percentage: Option<u32>,
+    pub health_check_tcp_destination: Option<String>,
+    pub health_check_udp_destination: Option<String>,
 
     // tryall
     pub delay_base: Option<u32>,
@@ -202,6 +204,8 @@ impl Default for ProxyGroup {
             health_check_wait: None,
             health_check_attempts: None,
             health_check_success_percentage: None,
+            health_check_tcp_destination: None,
+            health_check_udp_destination: None,
             delay_base: None,
             method: None,
             standby: None,
@@ -1030,6 +1034,12 @@ pub fn from_lines(lines: Vec<io::Result<String>>) -> Result<Config> {
                         let i = v.parse().ok();
                         group.health_check_success_percentage = i;
                     }
+                    "health-check-tcp-destination" => {
+                        group.health_check_tcp_destination = Some(v.to_owned());
+                    }
+                    "health-check-udp-destination" => {
+                        group.health_check_udp_destination = Some(v.to_owned());
+                    }
                     "delay-base" => {
                         let i = v.parse().ok();
                         group.delay_base = i;
@@ -1635,6 +1645,12 @@ pub fn to_common(conf: &Config) -> Result<common::Config> {
                                 health_check_attempts: ext_proxy_group.health_check_attempts,
                                 health_check_success_percentage: ext_proxy_group
                                     .health_check_success_percentage,
+                                health_check_tcp_destination: ext_proxy_group
+                                    .health_check_tcp_destination
+                                    .clone(),
+                                health_check_udp_destination: ext_proxy_group
+                                    .health_check_udp_destination
+                                    .clone(),
                                 failover: ext_proxy_group.failover,
                                 fallback_cache: ext_proxy_group.fallback_cache,
                                 cache_size: ext_proxy_group.cache_size,

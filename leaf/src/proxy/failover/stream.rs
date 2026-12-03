@@ -46,6 +46,7 @@ impl Handler {
         health_check_wait: bool,
         health_check_attempts: u32,
         health_check_success_percentage: u32,
+        health_check_target: super::HealthCheckTarget,
         dns_client: SyncDnsClient,
     ) -> (Self, Vec<AbortHandle>) {
         let mut abort_handles = Vec::new();
@@ -76,6 +77,7 @@ impl Handler {
                 notify.as_ref().cloned(),
                 health_check_attempts,
                 health_check_success_percentage,
+                health_check_target,
             ));
             abort_handles.push(abort_handle);
             let task: BoxFuture<'static, ()> = Box::pin(abortable.map(|_| ()));

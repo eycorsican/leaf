@@ -270,6 +270,12 @@ message FailOverOutboundSettings {
   // percentage, the outbound's RTT would be set to a timeout value, thus marks the
   // outbound as unavailable. Default 50.
 	uint32 health_check_success_percentage = 17;
+  // Where a TCP health check connects, as host:port; it speaks TLS and sends an
+  // HTTP request there. Default www.google.com:443.
+	string health_check_tcp_destination = 18;
+  // The DNS server a UDP health check queries, as ip:port. The query is for the
+  // TCP destination's name. Default 1.1.1.1:53.
+	string health_check_udp_destination = 19;
 }
 
 // The `standby` group (feature `outbound-standby`): the first healthy actor in
