@@ -247,7 +247,9 @@ pub struct AMuxOutboundSettings {
     #[serde(rename = "maxAccepts", alias = "max_accepts")]
     pub max_accepts: Option<u32>,
     pub concurrency: Option<u32>,
+    #[serde(rename = "maxRecvBytes", alias = "max_recv_bytes")]
     pub max_recv_bytes: Option<u64>,
+    #[serde(rename = "maxLifetime", alias = "max_lifetime")]
     pub max_lifetime: Option<u64>,
 }
 
@@ -1912,6 +1914,25 @@ mod tests {
         assert!(tls("").is_ok());
         assert!(tls(r#", "certificateKey": "/etc/leaf/client.key""#).is_err());
         assert!(tls(r#", "rawCertificateKey": ["-----BEGIN PRIVATE KEY-----"]"#).is_err());
+    }
+
+    #[cfg(feature = "config-json")]
+    #[test]
+    fn amux_limits_take_either_spelling() {
+        for (recv, lifetime) in [
+            ("maxRecvBytes", "maxLifetime"),
+            ("max_recv_bytes", "max_lifetime"),
+        ] {
+            let config = crate::config::json::from_string(&format!(
+                r#"{{"outbounds": [{{"tag": "m", "protocol": "amux", "settings": {{"{}": 1000, "{}": 60}}}}]}}"#,
+                recv, lifetime
+            ))
+            .unwrap();
+            let settings =
+                internal::AMuxOutboundSettings::parse_from_bytes(&config.outbounds[0].settings)
+                    .unwrap();
+            assert_eq!((settings.max_recv_bytes, settings.max_lifetime), (1000, 60));
+        }
     }
 }
 
