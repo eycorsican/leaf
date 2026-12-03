@@ -126,7 +126,7 @@ func newStreamEngine(args leafabi.CreateArgs) (leafabi.StreamEngine, error) {
 	if err != nil {
 		return nil, err
 	}
-	args.Host.Logf(leafabi.LevelInfo, "created Trojan stream engine for %s", args.Destination)
+	args.Host.Logf(leafabi.LevelDebug, "created Trojan stream engine for %s", args.Destination)
 	return &streamEngine{host: args.Host, header: header}, nil
 }
 
@@ -224,7 +224,7 @@ func newDatagramEngine(args leafabi.CreateArgs) (leafabi.DatagramEngine, error) 
 	if err != nil {
 		return nil, err
 	}
-	args.Host.Logf(leafabi.LevelInfo, "created Trojan datagram engine for %s", args.Destination)
+	args.Host.Logf(leafabi.LevelDebug, "created Trojan datagram engine for %s", args.Destination)
 	return &datagramEngine{host: args.Host, header: header}, nil
 }
 
