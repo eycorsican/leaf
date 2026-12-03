@@ -152,6 +152,14 @@ impl OutboundManager {
                     let settings =
                         config::SocksOutboundSettings::parse_from_bytes(&outbound.settings)
                             .map_err(|e| anyhow!("invalid [{}] outbound settings: {}", &tag, e))?;
+                    // Authentication is keyed on the username, as on the
+                    // inbound, so a password alone would quietly turn it off.
+                    if settings.username.is_empty() && !settings.password.is_empty() {
+                        return Err(anyhow!(
+                            "invalid [{}] outbound settings: password is set without a username",
+                            &tag
+                        ));
+                    }
                     let stream = Arc::new(socks::outbound::StreamHandler {
                         address: settings.address.clone(),
                         port: settings.port as u16,

@@ -113,7 +113,7 @@ outbound-drop = []
 outbound-redirect = []
 outbound-shadowsocks = ["hkdf", "sha-1", "md-5", "percent-encoding", "tokio-util"]
 outbound-obfs = ["base64", "memchr"]
-outbound-socks = ["async-socks5"]
+outbound-socks = []
 outbound-trojan = ["sha2", "hex"]
 outbound-tls = []
 outbound-ws = ["tungstenite", "tokio-tungstenite", "url", "http"]
@@ -227,7 +227,6 @@ url = { version = "2.5", optional = true }
 http = { version = "1.1", optional = true }
 
 # SOCKS outbound
-async-socks5 = { version = "0.6", optional = true }
 
 # Shadowsocks
 hkdf = { version = "0.12", optional = true }
