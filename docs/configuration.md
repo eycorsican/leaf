@@ -454,11 +454,11 @@ to run inside TLS. Put a `tls` outbound in front of it in a `chain`, as in
 
 ### `vmess`
 
-| Setting | Values |
-|---|---|
-| `address`, `port` | The server (required) |
-| `uuid` | The user id (required) |
-| `security` | `chacha20-ietf-poly1305` (also `chacha20-poly1305`) or `aes-128-gcm`. Required: any other value, including none, fails every connection. |
+| Setting | Values | Omitted |
+|---|---|---|
+| `address`, `port` | The server | required |
+| `uuid` | The user id | required |
+| `security` | `chacha20-ietf-poly1305` (also `chacha20-poly1305`) or `aes-128-gcm`. Any other value is a configuration error. | `chacha20-ietf-poly1305` |
 
 ### `vless`
 

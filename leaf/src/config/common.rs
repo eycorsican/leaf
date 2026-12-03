@@ -1216,9 +1216,27 @@ pub fn to_internal(mut config: Config) -> Result<internal::Config> {
                         if let Some(ext_uuid) = &ext_settings.uuid {
                             settings.uuid = ext_uuid.clone();
                         }
-                        if let Some(ext_security) = &ext_settings.security {
-                            settings.security = ext_security.clone();
+                        // The same default as the .conf format, and checked
+                        // here: an unknown cipher used to be accepted and then
+                        // fail every connection.
+                        let security = ext_settings
+                            .security
+                            .as_deref()
+                            .unwrap_or("chacha20-ietf-poly1305");
+                        // Stored lowercase: the cipher table it is looked up
+                        // in knows no other spelling.
+                        let security = security.to_lowercase();
+                        match security.as_str() {
+                            "chacha20-poly1305" | "chacha20-ietf-poly1305" | "aes-128-gcm" => {}
+                            _ => {
+                                return Err(anyhow::anyhow!(
+                                    "invalid [{}] vmess settings: unsupported security {}",
+                                    &outbound.tag,
+                                    security
+                                ))
+                            }
                         }
+                        settings.security = security;
                         let settings = settings.write_to_bytes().unwrap();
                         outbound.settings = settings;
                     }
@@ -1826,6 +1844,33 @@ mod tests {
         );
         assert_eq!(rules.len(), 1);
         assert_eq!(rules[0].domains.len(), 1);
+    }
+
+    #[cfg(feature = "config-json")]
+    fn vmess(security: &str) -> Result<internal::Config> {
+        crate::config::json::from_string(&format!(
+            r#"{{"outbounds": [{{"tag": "v", "protocol": "vmess", "settings":
+                {{"address": "192.0.2.1", "port": 443, "uuid": "b831381d-6324-4d53-ad4f-8cda48b30811"{}}}}}]}}"#,
+            security
+        ))
+    }
+
+    #[cfg(feature = "config-json")]
+    #[test]
+    fn vmess_security_has_a_default_and_is_checked() {
+        let config = vmess("").unwrap();
+        let settings =
+            internal::VMessOutboundSettings::parse_from_bytes(&config.outbounds[0].settings)
+                .unwrap();
+        assert_eq!(settings.security, "chacha20-ietf-poly1305");
+        assert!(vmess(r#", "security": "aes-128-gcm""#).is_ok());
+        assert!(vmess(r#", "security": "none""#).is_err());
+        // Accepted in any case, and stored as the cipher table spells it.
+        let config = vmess(r#", "security": "AES-128-GCM""#).unwrap();
+        let settings =
+            internal::VMessOutboundSettings::parse_from_bytes(&config.outbounds[0].settings)
+                .unwrap();
+        assert_eq!(settings.security, "aes-128-gcm");
     }
 }
 
