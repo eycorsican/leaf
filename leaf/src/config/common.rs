@@ -312,6 +312,16 @@ pub struct FailOverOutboundSettings {
         alias = "health_check_success_percentage"
     )]
     pub health_check_success_percentage: Option<u32>,
+    #[serde(
+        rename = "healthCheckTcpDestination",
+        alias = "health_check_tcp_destination"
+    )]
+    pub health_check_tcp_destination: Option<String>,
+    #[serde(
+        rename = "healthCheckUdpDestination",
+        alias = "health_check_udp_destination"
+    )]
+    pub health_check_udp_destination: Option<String>,
     pub failover: Option<bool>,
     #[serde(rename = "fallbackCache", alias = "fallback_cache")]
     pub fallback_cache: Option<bool>,
@@ -1446,6 +1456,14 @@ pub fn to_internal(mut config: Config) -> Result<internal::Config> {
                             ext_settings.health_check_attempts.unwrap_or(1);
                         settings.health_check_success_percentage =
                             ext_settings.health_check_success_percentage.unwrap_or(50);
+                        settings.health_check_tcp_destination = ext_settings
+                            .health_check_tcp_destination
+                            .clone()
+                            .unwrap_or_default();
+                        settings.health_check_udp_destination = ext_settings
+                            .health_check_udp_destination
+                            .clone()
+                            .unwrap_or_default();
                         settings.check_interval = ext_settings.check_interval.unwrap_or(300); // 300 secs
                         settings.failover = ext_settings.failover.unwrap_or(true);
                         settings.fallback_cache = ext_settings.fallback_cache.unwrap_or(false);
@@ -1949,6 +1967,22 @@ mod tests {
             internal::FailOverOutboundSettings::parse_from_bytes(&config.outbounds[0].settings)
                 .unwrap();
         assert_eq!(settings.last_resort.as_deref(), Some("b"));
+    }
+
+    #[cfg(feature = "config-json")]
+    #[test]
+    fn failover_health_check_destinations_are_passed_on() {
+        let config = crate::config::json::from_string(
+            r#"{"outbounds": [{"tag": "f", "protocol": "failover", "settings": {"actors": ["a"],
+                "healthCheckTcpDestination": "example.com:443",
+                "healthCheckUdpDestination": "192.0.2.53:53"}}]}"#,
+        )
+        .unwrap();
+        let settings =
+            internal::FailOverOutboundSettings::parse_from_bytes(&config.outbounds[0].settings)
+                .unwrap();
+        assert_eq!(settings.health_check_tcp_destination, "example.com:443");
+        assert_eq!(settings.health_check_udp_destination, "192.0.2.53:53");
     }
 }
 

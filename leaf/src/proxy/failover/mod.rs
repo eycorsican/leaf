@@ -34,6 +34,87 @@ impl Measure {
     }
 }
 
+/// Where health checks go. Every check reaches its destination through the
+/// actor it measures, `direct` ones included, on a timer: a pattern an
+/// observer can see, and one the deployer should get to choose.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HealthCheckTarget {
+    /// Spoken to over TLS, with an HTTP request.
+    pub tcp: SocksAddr,
+    /// A DNS server, asked for the TCP destination's name.
+    pub udp: SocketAddr,
+}
+
+impl Default for HealthCheckTarget {
+    fn default() -> Self {
+        Self {
+            tcp: SocksAddr::Domain("www.google.com".to_string(), 443),
+            udp: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53),
+        }
+    }
+}
+
+impl HealthCheckTarget {
+    /// Builds a target from the two settings, `host:port` and `ip:port`;
+    /// either may be empty for its default.
+    pub fn parse(tcp: &str, udp: &str) -> Result<Self, String> {
+        let mut target = Self::default();
+        if !tcp.is_empty() {
+            let (host, port) = tcp
+                .rsplit_once(':')
+                .and_then(|(host, port)| Some((host, port.parse::<u16>().ok()?)))
+                .ok_or_else(|| format!("health check destination {} is not host:port", tcp))?;
+            // An IPv6 address goes in brackets; without them the split above
+            // took its last group for the port.
+            let host = match host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+                Some(inner) => inner,
+                None if host.contains(':') => {
+                    return Err(format!(
+                        "health check destination {} needs brackets around an IPv6 address",
+                        tcp
+                    ))
+                }
+                None => host,
+            };
+            target.tcp = match host.parse::<IpAddr>() {
+                Ok(ip) => SocksAddr::Ip(SocketAddr::new(ip, port)),
+                Err(_) if !host.is_empty() => SocksAddr::Domain(host.to_string(), port),
+                Err(_) => return Err(format!("health check destination {} has no host", tcp)),
+            };
+        }
+        if !udp.is_empty() {
+            target.udp = udp
+                .parse()
+                .map_err(|_| format!("health check DNS server {} is not ip:port", udp))?;
+        }
+        Ok(target)
+    }
+
+    /// The name the UDP check asks about: the TCP destination's, so that a
+    /// check names nothing the deployer did not, or the root zone when that
+    /// destination is an address.
+    fn query_name(&self) -> String {
+        match &self.tcp {
+            SocksAddr::Domain(name, _) => format!("{}.", name.trim_end_matches('.')),
+            SocksAddr::Ip(_) => ".".to_string(),
+        }
+    }
+
+    /// The HTTP Host header: the host, and the port when it is not 443.
+    fn host(&self) -> String {
+        let (host, port) = match &self.tcp {
+            SocksAddr::Domain(name, port) => (name.clone(), *port),
+            SocksAddr::Ip(addr) if addr.is_ipv6() => (format!("[{}]", addr.ip()), addr.port()),
+            SocksAddr::Ip(addr) => (addr.ip().to_string(), addr.port()),
+        };
+        if port == 443 {
+            host
+        } else {
+            format!("{}:{}", host, port)
+        }
+    }
+}
+
 async fn single_health_check(
     network: Network,
     idx: usize,
@@ -41,6 +122,7 @@ async fn single_health_check(
     h: AnyOutboundHandler,
     dns_client: SyncDnsClient,
     delay: u32,
+    target: &HealthCheckTarget,
 ) -> Measure {
     tokio::time::sleep(Duration::from_millis(
         StdRng::from_entropy().gen_range(0..=delay) as u64,
@@ -48,8 +130,8 @@ async fn single_health_check(
     .await;
 
     let dest = match network {
-        Network::Tcp => SocksAddr::Domain("www.google.com".to_string(), 443),
-        Network::Udp => SocksAddr::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53)),
+        Network::Tcp => target.tcp.clone(),
+        Network::Udp => SocksAddr::Ip(target.udp),
     };
 
     let sess = Session {
@@ -94,7 +176,12 @@ async fn single_health_check(
                         return Measure::new(idx, u128::MAX - 1, tag);
                     };
 
-                    if stream.write_all(b"GET / HTTP/1.1\r\n\r\n").await.is_err() {
+                    // A request any server would take for an ordinary one.
+                    let request = format!(
+                        "GET / HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+                        target.host()
+                    );
+                    if stream.write_all(request.as_bytes()).await.is_err() {
                         return Measure::new(idx, u128::MAX - 2, tag);
                     }
                     let mut buf = BytesMut::with_capacity(2 * 1024);
@@ -135,10 +222,9 @@ async fn single_health_check(
             };
             match h.handle(&sess, transport).await {
                 Ok(socket) => {
-                    let addr =
-                        SocksAddr::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53));
+                    let addr = SocksAddr::Ip(target.udp);
                     let mut msg = Message::new();
-                    let name = match Name::from_str("www.google.com.") {
+                    let name = match Name::from_str(&target.query_name()) {
                         Ok(n) => n,
                         Err(e) => {
                             warn!("invalid domain name: {}", e);
@@ -198,6 +284,7 @@ async fn health_check(
     health_check_timeout: u64,
     health_check_attempts: u32,
     health_check_success_percentage: u32,
+    target: &HealthCheckTarget,
 ) -> Measure {
     debug!("health checking [{}] ({}) index ({})", &tag, &network, idx);
     let health_check_timeout = Duration::from_secs(health_check_timeout);
@@ -213,6 +300,7 @@ async fn health_check(
                 h.clone(),
                 dns_client.clone(),
                 delay,
+                target,
             ),
         ));
     }
@@ -266,6 +354,7 @@ async fn health_check_task(
     wait_for_health_check: Option<Arc<Notify>>,
     health_check_attempts: u32,
     health_check_success_percentage: u32,
+    target: HealthCheckTarget,
 ) {
     loop {
         let last_active = Instant::now()
@@ -286,6 +375,7 @@ async fn health_check_task(
                     health_check_timeout as u64,
                     health_check_attempts,
                     health_check_success_percentage,
+                    &target,
                 )));
             }
             let mut measures = futures::future::join_all(checks).await;
@@ -385,5 +475,96 @@ async fn health_check_task(
         }
 
         tokio::time::sleep(Duration::from_secs(check_interval as u64)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_target_takes_its_defaults_and_its_settings() {
+        assert_eq!(
+            HealthCheckTarget::parse("", "").unwrap(),
+            HealthCheckTarget::default()
+        );
+        let target = HealthCheckTarget::parse("example.com:8443", "192.0.2.53:5353").unwrap();
+        assert_eq!(
+            target.tcp,
+            SocksAddr::Domain("example.com".to_string(), 8443)
+        );
+        assert_eq!(target.udp, "192.0.2.53:5353".parse().unwrap());
+        assert_eq!(target.query_name(), "example.com.");
+        assert_eq!(target.host(), "example.com:8443");
+        let target = HealthCheckTarget::parse("[2001:db8::1]:443", "").unwrap();
+        assert_eq!(
+            target.tcp,
+            SocksAddr::Ip("[2001:db8::1]:443".parse().unwrap())
+        );
+        assert_eq!(target.host(), "[2001:db8::1]");
+        assert_eq!(target.query_name(), ".");
+        for bad in ["example.com", ":443", "example.com:http", "2001:db8::1:443"] {
+            assert!(HealthCheckTarget::parse(bad, "").is_err(), "{}", bad);
+        }
+        assert!(HealthCheckTarget::parse("", "resolver.example:53").is_err());
+    }
+
+    #[cfg(feature = "outbound-direct")]
+    #[tokio::test]
+    async fn checks_go_where_they_are_told() {
+        use crate::proxy::outbound::HandlerBuilder;
+
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = HealthCheckTarget::parse(
+            &format!("localhost:{}", tcp.local_addr().unwrap().port()),
+            &udp.local_addr().unwrap().to_string(),
+        )
+        .unwrap();
+        // The name is the check's own business; resolving it goes to the
+        // system, which knows localhost without the network.
+        let mut dns = crate::config::Dns::new();
+        dns.servers.push("system".to_string());
+        let dns = protobuf::MessageField::some(dns);
+        let dns_client = Arc::new(tokio::sync::RwLock::new(
+            crate::app::dns::DnsClient::new(&dns).unwrap(),
+        ));
+        let direct: AnyOutboundHandler = HandlerBuilder::default()
+            .tag("direct".to_string())
+            .stream_handler(Arc::new(crate::proxy::direct::StreamHandler))
+            .datagram_handler(Arc::new(crate::proxy::direct::DatagramHandler))
+            .is_direct(true)
+            .build();
+
+        let check = tokio::spawn({
+            let (direct, dns_client, target) = (direct.clone(), dns_client.clone(), target.clone());
+            async move {
+                single_health_check(Network::Tcp, 0, "d".into(), direct, dns_client, 0, &target)
+                    .await
+            }
+        });
+        let accepted = timeout(Duration::from_secs(5), tcp.accept()).await;
+        assert!(
+            accepted.is_ok(),
+            "the tcp check did not reach its destination"
+        );
+        drop(accepted);
+        check.abort();
+
+        let check = tokio::spawn({
+            let target = target.clone();
+            async move {
+                single_health_check(Network::Udp, 0, "d".into(), direct, dns_client, 0, &target)
+                    .await
+            }
+        });
+        let mut buf = [0u8; 512];
+        let (n, _) = timeout(Duration::from_secs(5), udp.recv_from(&mut buf))
+            .await
+            .expect("the udp check did not reach its server")
+            .unwrap();
+        let query = Message::from_vec(&buf[..n]).unwrap();
+        assert_eq!(query.queries()[0].name().to_string(), "localhost.");
+        check.abort();
     }
 }
