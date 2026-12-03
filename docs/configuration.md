@@ -600,6 +600,8 @@ Uses the first healthy outbound in a list and moves to the next when it fails.
 | `healthCheckAttempts` | Checks per actor per round; the RTT is their average | `1` |
 | `healthCheckSuccessPercentage` | Share of attempts that must succeed for an actor to count as up | `50` |
 | `healthCheckPrefers` | Actors to prefer when they are healthy | none |
+| `healthCheckTcpDestination` | Where a TCP check connects, as `host:port`, with an IPv6 address in brackets. It must speak TLS there: the check does a TLS handshake and an HTTP `GET /`. | `www.google.com:443` |
+| `healthCheckUdpDestination` | The DNS server a UDP check queries, as `ip:port`. It asks for the TCP destination's name, or the root zone when that is an address. | `1.1.1.1:53` |
 | `fallbackCache` | Remember which actor worked for a destination | `false` |
 | `cacheSize` | Entries in that cache | `256` |
 | `cacheTimeout` | Minutes an entry lives | `60` |
@@ -609,11 +611,14 @@ Uses the first healthy outbound in a list and moves to the next when it fails.
 - A `direct` actor in the list is a direct fallback: when the proxy is down,
   requests go straight to their destination over the local network. Leave it
   out where that must not happen; the request then fails instead.
-- A health check opens a TCP connection to `www.google.com:443` and sends a DNS
-  query for `www.google.com` to `1.1.1.1:53` through every actor, every
+- A health check opens a TLS connection to `healthCheckTcpDestination` and
+  sends a DNS query to `healthCheckUdpDestination` through every actor, every
   `checkInterval` seconds while there is traffic. Through a proxy that is a
   regular pattern an observer can see. Through a `direct` actor it is a direct
-  connection, and where Google is blocked it marks the direct actor as down.
+  connection, made in the clear for the DNS query, and with the defaults --
+  Google and Cloudflare -- a blocked destination marks the direct actor as
+  down. Pick destinations that are unremarkable on the network in question,
+  or turn `healthCheck` off.
 
 ### `select`
 
@@ -943,7 +948,8 @@ The `failover` keys are the JSON settings in kebab-case: `fail-timeout`,
 `health-check`, `check-interval`, `health-check-timeout`, `health-check-delay`,
 `health-check-active`, `health-check-prefers`, `health-check-on-start`,
 `health-check-wait`, `health-check-attempts`,
-`health-check-success-percentage`, `fallback-cache`, `cache-size`,
+`health-check-success-percentage`, `health-check-tcp-destination`,
+`health-check-udp-destination`, `fallback-cache`, `cache-size`,
 `cache-timeout`. `last-resort` is the failover's `lastResort`.
 
 ### `[Rule]`

@@ -532,6 +532,11 @@ impl OutboundManager {
                             },
                             None => None,
                         };
+                        let health_check_target = failover::HealthCheckTarget::parse(
+                            &settings.health_check_tcp_destination,
+                            &settings.health_check_udp_destination,
+                        )
+                        .map_err(|e| anyhow!("invalid [{}] outbound settings: {}", &tag, e))?;
                         let (stream, mut stream_abort_handles) = failover::StreamHandler::new(
                             actors.clone(),
                             settings.fail_timeout,
@@ -550,6 +555,7 @@ impl OutboundManager {
                             settings.health_check_wait,
                             settings.health_check_attempts,
                             settings.health_check_success_percentage,
+                            health_check_target.clone(),
                             dns_client.clone(),
                         );
                         let (datagram, mut datagram_abort_handles) = failover::DatagramHandler::new(
@@ -567,6 +573,7 @@ impl OutboundManager {
                             settings.health_check_wait,
                             settings.health_check_attempts,
                             settings.health_check_success_percentage,
+                            health_check_target,
                             dns_client.clone(),
                         );
                         let handler = HandlerBuilder::default()
