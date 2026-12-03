@@ -705,12 +705,14 @@ does not matter.
   goes through the proxy. Leave it off unless IP rules must see names.
 - A route that cannot be decided -- a failed lookup for `domainResolve` -- ends
   the connection; it is not sent directly.
-- Give `geoip` one country code per rule: several codes in one rule do not
-  match as alternatives. Write one rule per country.
-- If `geo.mmdb`, or the file of an `external` rule, cannot be opened, leaf warns
-  and drops that condition, and the rest of the rule still applies. A rule of
-  `geoip` and `network` then matches every connection on that network. Check
-  the log at startup.
+- Several `geoip` codes in one rule are alternatives, like the values of any
+  other condition.
+- A country whose `geo.mmdb` cannot be opened, or an `external` list that
+  cannot be loaded or has nothing for its tag, matches nothing. When nothing
+  else of that kind is left in the rule, leaf drops the whole rule rather than
+  let its other conditions match on their own, and that traffic falls through
+  to the rules below, or to the first outbound. leaf says so at startup; check
+  the log.
 - Regex entries in a `site.dat` are skipped.
 
 ## Environment variables
