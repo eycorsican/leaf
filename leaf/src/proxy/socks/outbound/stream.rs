@@ -1,10 +1,10 @@
-use async_socks5::Auth;
 use std::io;
 
 use async_trait::async_trait;
-use futures::future::TryFutureExt;
 
 use crate::{proxy::*, session::*};
+
+use super::{handshake, Credentials, CMD_CONNECT};
 
 pub struct Handler {
     pub address: String,
@@ -27,25 +27,14 @@ impl OutboundStreamHandler for Handler {
     ) -> io::Result<AnyStream> {
         tracing::trace!("handling outbound stream");
         let mut stream = stream.ok_or_else(|| io::Error::other("invalid input"))?;
-        let auth = match (&self.username, &self.password) {
-            (auth_username, _) if auth_username.is_empty() => None,
-            (auth_username, auth_password) => Some(Auth {
-                username: auth_username.to_owned(),
-                password: auth_password.to_owned(),
-            }),
-        };
-        match &sess.destination {
-            SocksAddr::Ip(a) => {
-                let _ = async_socks5::connect(&mut stream, a.to_owned(), auth)
-                    .map_err(io::Error::other)
-                    .await?;
-            }
-            SocksAddr::Domain(domain, port) => {
-                let _ = async_socks5::connect(&mut stream, (domain.to_owned(), *port), auth)
-                    .map_err(io::Error::other)
-                    .await?;
-            }
-        }
+        let credentials = Credentials::configured(&self.username, &self.password);
+        handshake(
+            &mut stream,
+            CMD_CONNECT,
+            &sess.destination,
+            credentials.as_ref(),
+        )
+        .await?;
         Ok(stream)
     }
 }
