@@ -67,18 +67,15 @@ impl InboundDatagramRecvHalf for DatagramRecvHalf {
     ) -> ProxyResult<(usize, DatagramSource, SocksAddr)> {
         let mut recv_buf = vec![0u8; buf.len()];
         let (n, mut src_addr, _) = self.0.recv_from(&mut recv_buf).await?;
-        let dst_addr = SocksAddr::try_from((&recv_buf[0..], SocksAddrWireType::PortLast))
+        let packet = &recv_buf[..n];
+        let dst_addr = SocksAddr::try_from((packet, SocksAddrWireType::PortLast))
             .map_err(|e| ProxyError::DatagramWarn(anyhow!("parse target address failed: {}", e)))?;
-        let id = u64::from_be_bytes(
-            recv_buf[dst_addr.size()..dst_addr.size() + 8]
-                .try_into()
-                .unwrap(),
-        );
-
         let header_size = dst_addr.size() + 8;
-        let payload_size = n - header_size;
-        assert!(buf.len() >= payload_size);
-        let real_payload = &recv_buf[header_size..header_size + payload_size];
+        let Some(id_bytes) = packet.get(dst_addr.size()..header_size) else {
+            return Err(ProxyError::DatagramWarn(anyhow!("short message")));
+        };
+        let id = u64::from_be_bytes(id_bytes.try_into().unwrap());
+        let real_payload = &packet[header_size..];
 
         let (local_addr, process_name) =
             if let Some(info) = super::UDP_LOCAL_INFO.lock().unwrap().get(&id) {
@@ -129,8 +126,8 @@ impl InboundDatagramRecvHalf for DatagramRecvHalf {
             }
         };
 
-        buf[..payload_size].copy_from_slice(real_payload);
-        Ok((payload_size, src_addr, dst_addr))
+        buf[..real_payload.len()].copy_from_slice(real_payload);
+        Ok((real_payload.len(), src_addr, dst_addr))
     }
 }
 
