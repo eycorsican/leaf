@@ -148,6 +148,16 @@ impl Stack {
         if !seg.flags.has(TcpFlags::SYN) {
             return;
         }
+        // IPv6 refused: reset right away so the application falls back to IPv4.
+        if self.env.reject_ipv6 && seg.remote.is_ipv6() {
+            self.env.net.send_reset(
+                seg.local,
+                seg.remote,
+                SeqNum::new(0),
+                seg.seq + u32::from(seg.len),
+            );
+            return;
+        }
         // No room for it: the SYN goes unanswered.
         let Some(key) = self.open() else {
             return;

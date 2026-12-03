@@ -64,6 +64,7 @@ impl TcpEngine {
                 keepalive_idle_ms,
                 limits.max_connections,
                 limits.memory_budget,
+                limits.reject_ipv6,
             ),
         }
     }
@@ -239,5 +240,74 @@ impl TcpEngine {
             open_handles: apps.conns.values().filter(|c| c.open).count(),
             buffered_bytes: apps.rx_bytes + self.stack.buffered(),
         }
+    }
+}
+
+#[cfg(test)]
+mod reject_ipv6_tests {
+    use super::*;
+    use crate::proxy::tun::netstack::{ip, wire};
+    use std::net::IpAddr;
+
+    fn syn(src: IpAddr, dst: IpAddr) -> Vec<u8> {
+        let mut seg = vec![0u8; 20];
+        seg[0..2].copy_from_slice(&40000u16.to_be_bytes());
+        seg[2..4].copy_from_slice(&443u16.to_be_bytes());
+        seg[4..8].copy_from_slice(&1000u32.to_be_bytes());
+        seg[12] = 5 << 4;
+        seg[13] = 0x02; // SYN
+        seg[14..16].copy_from_slice(&65535u16.to_be_bytes());
+        wire::fill_transport_checksum(src, dst, 6, &mut seg, 16);
+        ip::build_packet(src, dst, 6, &seg).unwrap()
+    }
+
+    fn reply_flags(engine: &mut TcpEngine) -> Vec<(u8, u32)> {
+        let mut out = Vec::new();
+        engine.drain_output(&mut out);
+        out.iter()
+            .map(|p| {
+                let v = ip::parse(p).unwrap();
+                let h = wire::read_tcp(v.payload).unwrap();
+                (v.payload[13], h.ack)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn ipv6_syn_is_reset_when_rejected() {
+        let limits = Limits {
+            reject_ipv6: true,
+            ..Limits::default()
+        };
+        let mut e = TcpEngine::new(limits);
+        e.input(
+            Instant::from_micros(1_000),
+            &syn("fd00::2".parse().unwrap(), "2001:db8::1".parse().unwrap()),
+        );
+        let r = reply_flags(&mut e);
+        assert_eq!(r.len(), 1);
+        assert!(r[0].0 & 0x04 != 0, "RST expected, flags {:#x}", r[0].0);
+        assert_eq!(r[0].1, 1001);
+        assert!(e.accept().is_none());
+
+        // IPv4 is still accepted (SYN-ACK).
+        e.input(
+            Instant::from_micros(1_000),
+            &syn("10.0.0.2".parse().unwrap(), "1.1.1.1".parse().unwrap()),
+        );
+        let r = reply_flags(&mut e);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].0 & 0x12, 0x12, "SYN-ACK expected, flags {:#x}", r[0].0);
+    }
+
+    #[test]
+    fn ipv6_syn_is_accepted_by_default() {
+        let mut e = TcpEngine::new(Limits::default());
+        e.input(
+            Instant::from_micros(1_000),
+            &syn("fd00::2".parse().unwrap(), "2001:db8::1".parse().unwrap()),
+        );
+        let r = reply_flags(&mut e);
+        assert_eq!(r[0].0 & 0x12, 0x12);
     }
 }

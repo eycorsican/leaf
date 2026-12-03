@@ -176,6 +176,12 @@ fn new_netstack(
     if let Some(mtu) = mtu {
         config.limits.mtu = mtu;
     }
+    // Read on every start (not cached), so a host app can change it between runs.
+    // Refuses IPv6 (RST for TCP, UDP dropped) so applications use IPv4.
+    config.limits.reject_ipv6 = crate::option::get_env_var_or("TUN_REJECT_IPV6", false);
+    if config.limits.reject_ipv6 {
+        tracing::info!("TUN rejects IPv6 (TCP reset, UDP dropped)");
+    }
     let (stack, mut tcp_listener, udp_socket) = netstack::new(config);
 
     Ok(Box::pin(async move {

@@ -353,6 +353,8 @@ pub struct Env {
     pub isn: IsnGenerator,
     /// Keep-alive idle time set on accept; 0 for none.
     pub keepalive_idle_ms: u32,
+    /// Answer IPv6 SYNs with RST instead of accepting them.
+    pub reject_ipv6: bool,
     pub budget: Budget,
     /// The connection a segment is being processed for: its output waits
     /// until the processing is done.
@@ -401,6 +403,7 @@ impl Stack {
         keepalive_idle_ms: u32,
         max_connections: usize,
         budget: Option<usize>,
+        reject_ipv6: bool,
     ) -> Stack {
         Stack {
             conns: Slab::default(),
@@ -423,6 +426,7 @@ impl Stack {
                 apps: Apps::new(max_connections),
                 isn,
                 keepalive_idle_ms,
+                reject_ipv6,
                 budget: Budget {
                     cap: budget,
                     others: 0,

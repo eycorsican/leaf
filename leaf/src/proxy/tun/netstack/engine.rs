@@ -66,6 +66,10 @@ pub struct Limits {
     /// per-connection bounds. Backends that allocate whole buffers up front
     /// cannot honour it and ignore it.
     pub memory_budget: Option<usize>,
+    /// Refuse IPv6: a SYN is answered with RST and UDP is dropped, so
+    /// applications fall back to IPv4 at once instead of being accepted and
+    /// failing later (the stack completes handshakes before dialing out).
+    pub reject_ipv6: bool,
 }
 
 impl Default for Limits {
@@ -82,6 +86,7 @@ impl Default for Limits {
             keepalive: Some(Duration::from_secs(60)),
             mtu: 1500,
             memory_budget: Some(budget),
+            reject_ipv6: false,
         }
     }
 }

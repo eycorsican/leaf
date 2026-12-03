@@ -268,6 +268,10 @@ impl Core {
     }
 
     fn input_udp(&mut self, view: &ip::IpView<'_>) {
+        if self.config.limits.reject_ipv6 && view.src.is_ipv6() {
+            self.input_ignored += 1;
+            return;
+        }
         let Some((src_port, dst_port, data)) = ip::parse_udp(view) else {
             self.input_ignored += 1;
             return;
