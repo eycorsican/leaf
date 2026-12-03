@@ -85,9 +85,27 @@ impl InboundManager {
                         } else {
                             Some(settings.password)
                         };
+                        // Authentication is keyed on the username, so a
+                        // password alone would quietly turn it off.
+                        if username.is_none() && password.is_some() {
+                            return Err(anyhow!(
+                                "invalid [{}] inbound settings: password is set without a username",
+                                &tag
+                            ));
+                        }
                     }
-                    let stream = Arc::new(socks::inbound::StreamHandler { username, password });
-                    let datagram = Arc::new(socks::inbound::DatagramHandler);
+                    // Only an inbound that authenticates has anyone to tell
+                    // apart; without a password it relays for whoever asks,
+                    // over TCP and UDP alike.
+                    let associations = username
+                        .is_some()
+                        .then(|| Arc::new(socks::inbound::Associations::default()));
+                    let stream = Arc::new(socks::inbound::StreamHandler {
+                        username,
+                        password,
+                        associations: associations.clone(),
+                    });
+                    let datagram = Arc::new(socks::inbound::DatagramHandler { associations });
                     let handler = Arc::new(proxy::inbound::Handler::new(
                         tag.clone(),
                         Some(stream),
