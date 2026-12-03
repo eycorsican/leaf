@@ -162,8 +162,9 @@ against ordinary traffic from the same vantage point.
 - Inbounds listen on `127.0.0.1` unless told otherwise. On any other address
   anyone who can reach the port can use the proxy.
 - The `http` inbound has no authentication.
-- A `socks` inbound's username and password apply to TCP only; its UDP relay
-  answers anyone who can reach it.
+- A `socks` inbound's username and password are sent in the clear, and its UDP
+  relay tells clients apart by IP address only: anyone sharing an
+  authenticated client's address can use its association.
 
 ## Plugins
 

@@ -179,16 +179,23 @@ An HTTP proxy (`CONNECT` and plain requests). No settings, no authentication.
 
 ### `socks`
 
-A SOCKS5 proxy, TCP `CONNECT` and `UDP ASSOCIATE`.
+A SOCKS5 proxy, TCP `CONNECT` and `UDP ASSOCIATE`, and SOCKS4/4a `CONNECT`
+when no username is set.
 
 | Setting | Meaning | Omitted |
 |---|---|---|
 | `username` | Require username/password authentication | no authentication |
-| `password` | The password. Set it whenever `username` is set. | |
+| `password` | The password | empty, when `username` is set; leaf refuses a `password` without a `username` |
 
-**Security.** The username and password protect TCP only. The UDP relay answers
-any datagram that reaches the inbound's port, from any address, so keep a SOCKS
-inbound on loopback.
+With a username set, SOCKS4 clients are refused, since SOCKS4 has no password,
+and the UDP relay drops datagrams from any IP address that does not hold an
+open, authenticated `UDP ASSOCIATE` connection. The association ends when that
+connection closes.
+
+**Security.** The UDP check is by IP address: other users on an authenticated
+client's host, or behind the same NAT, can use its association while it is
+open. The credentials cross the network in the clear. Keep a SOCKS inbound on
+loopback, or behind something that encrypts.
 
 ### `shadowsocks`
 
