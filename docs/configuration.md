@@ -882,7 +882,7 @@ quotes nothing. There is no way to write a `"` inside a quoted value.
 |---|---|
 | `loglevel`, `logoutput`, `logformat` | `log.level`, `log.output`, `log.format` |
 | `dns-server = a, b` | `dns.servers` |
-| `dns-interface` | Read and ignored |
+| `dns-interface` | Refused: it was never acted on. `OUTBOUND_INTERFACE` in `[Env]` binds every socket leaf opens, DNS included |
 | `interface`, `port` (or `http-interface`, `http-port`) | An `http` inbound, tag `http`, when both are set |
 | `socks-interface`, `socks-port` | A `socks` inbound, tag `socks`, no authentication, when both are set |
 | `tun = auto` | A `tun` inbound with `auto` |
@@ -926,7 +926,7 @@ used across a network that is watched. The keys:
 | `quic=true` | A `quic` transport instead of TLS, ALPN `http/1.1` |
 | `uuid`, `username` | The VMess or VLESS id |
 | `reality-public-key`, `reality-short-id` | `reality` settings |
-| `interface` | Read and ignored |
+| `interface` | Refused, as `dns-interface` |
 
 ### `[Proxy Group]`
 
@@ -943,8 +943,8 @@ The `failover` keys are the JSON settings in kebab-case: `fail-timeout`,
 `health-check-active`, `health-check-prefers`, `health-check-on-start`,
 `health-check-wait`, `health-check-attempts`,
 `health-check-success-percentage`, `fallback-cache`, `cache-size`,
-`cache-timeout`. `last-resort` names an outbound to use when every actor is
-down; it is read but not yet passed on.
+`cache-timeout`. `last-resort` is not implemented: leaf prints a warning and
+ignores it, so when every actor is down connections fail.
 
 ### `[Rule]`
 

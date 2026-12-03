@@ -684,7 +684,11 @@ pub fn from_lines(lines: Vec<io::Result<String>>) -> Result<Config> {
                 general.dns_server = get_char_sep_slice(parts[1], ',');
             }
             "dns-interface" => {
-                general.dns_interface = get_string(parts[1]);
+                // Never acted on: queries left through the default route,
+                // not the interface the deployer named.
+                return Err(anyhow::anyhow!(
+                    "dns-interface is not supported; set OUTBOUND_INTERFACE in [Env], which binds every socket leaf opens"
+                ));
             }
             "always-real-ip" => {
                 general.always_real_ip = get_char_sep_slice(parts[1], ',');
@@ -834,7 +838,11 @@ pub fn from_lines(lines: Vec<io::Result<String>>) -> Result<Config> {
                     proxy.reality_short_id = Some(v.to_string());
                 }
                 "interface" => {
-                    proxy.interface = v.to_string();
+                    // Never acted on, as dns-interface.
+                    return Err(anyhow::anyhow!(
+                        "[{}] interface is not supported; set OUTBOUND_INTERFACE in [Env], which binds every socket leaf opens",
+                        proxy.tag
+                    ));
                 }
                 _ => {}
             }
@@ -983,11 +991,13 @@ pub fn from_lines(lines: Vec<io::Result<String>>) -> Result<Config> {
                         group.cache_timeout = i;
                     }
                     "last-resort" => {
-                        group.last_resort = if !v.is_empty() {
-                            Some(v.to_owned())
-                        } else {
-                            None
-                        };
+                        // Not implemented. Ignoring it fails closed: with
+                        // every actor down the connection fails rather
+                        // than going elsewhere.
+                        println!(
+                            "[{}] last-resort is not supported and is ignored: when every actor is down, connections fail",
+                            group.tag
+                        );
                     }
                     "health-check-timeout" => {
                         let i = v.parse().ok();
@@ -2181,5 +2191,15 @@ mod value_tests {
         let p = proxies("[Proxy]\nSS = ss, 1.2.3.4, 8388, aes-128-gcm, prefix=x, secret\n");
         assert_eq!(p[0].encrypt_method.as_deref(), Some("aes-128-gcm"));
         assert_eq!(p[0].password.as_deref(), Some("secret"));
+    }
+
+    #[test]
+    fn keys_that_were_never_acted_on_are_refused() {
+        let parse = |conf: &str| from_lines(conf.lines().map(|s| Ok(s.to_string())).collect());
+        assert!(parse("[General]\ndns-interface = en0\n").is_err());
+        assert!(parse("[Proxy]\nT = trojan, 1.2.3.4, 443, pw, interface=en0\n").is_err());
+        assert!(
+            parse("[Proxy]\nA = direct\n[Proxy Group]\nG = failover, A, last-resort=A\n").is_ok()
+        );
     }
 }
