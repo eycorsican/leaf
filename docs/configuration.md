@@ -782,6 +782,7 @@ loopback.
 |---|---|---|
 | `INBOUND_ACCEPT_TIMEOUT` | Seconds a `chain` inbound handshake may take | `60` |
 | `OUTBOUND_DIAL_TIMEOUT` | Seconds to connect | `8` |
+| `OUTBOUND_HANDSHAKE_TIMEOUT` | Seconds an outbound's protocol handshake may take once connected -- TLS, WebSocket, the proxy request, every stage of a chain. A failover is not bounded as a whole: each actor has its `failTimeout`, and its last resort this limit. `0` for no limit | `30` |
 | `OUTBOUND_DIAL_ORDER` | Order to try a name's addresses: `ordered`, `random`, `partial-random` | `ordered` |
 | `OUTBOUND_DIAL_CONCURRENCY` | Addresses tried at once | `1` |
 | `ENDPOINT_TCP_CONCURRENCY` | Proxy connections at once | `1024` (iOS `45`) |

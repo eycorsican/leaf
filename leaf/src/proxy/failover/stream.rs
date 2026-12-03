@@ -125,6 +125,11 @@ impl OutboundStreamHandler for Handler {
         OutboundConnect::Unknown
     }
 
+    // Each actor has fail_timeout; the last resort is bounded below.
+    fn bounds_own_handshake(&self) -> bool {
+        true
+    }
+
     async fn handle<'a>(
         &'a self,
         sess: &'a Session,
@@ -183,14 +188,16 @@ impl OutboundStreamHandler for Handler {
                 sess.destination,
                 a.tag()
             );
-            return a
-                .stream()?
-                .handle(
-                    sess,
-                    None,
-                    connect_stream_outbound(sess, self.dns_client.clone(), a).await?,
-                )
-                .await;
+            return crate::proxy::bounded_handshake(async {
+                a.stream()?
+                    .handle(
+                        sess,
+                        None,
+                        connect_stream_outbound(sess, self.dns_client.clone(), a).await?,
+                    )
+                    .await
+            })
+            .await;
         }
 
         for (sche_idx, actor_idx) in schedule.into_iter().enumerate() {
@@ -261,14 +268,16 @@ impl OutboundStreamHandler for Handler {
                 sess.destination,
                 a.tag()
             );
-            return a
-                .stream()?
-                .handle(
-                    sess,
-                    None,
-                    connect_stream_outbound(sess, self.dns_client.clone(), a).await?,
-                )
-                .await;
+            return crate::proxy::bounded_handshake(async {
+                a.stream()?
+                    .handle(
+                        sess,
+                        None,
+                        connect_stream_outbound(sess, self.dns_client.clone(), a).await?,
+                    )
+                    .await
+            })
+            .await;
         }
 
         Err(io::Error::other("all outbound attempts failed"))
