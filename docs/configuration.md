@@ -272,8 +272,14 @@ Windows, iOS, Android).
 | `auto` | Create the device and take over the default route | `false` |
 | `name`, `address`, `gateway`, `netmask` | Create a device with these values (when neither `fd` nor `auto` is used) | |
 | `mtu` | MTU of a device leaf creates | `1500` |
-| `fakeDnsInclude` | Names to answer with FakeDNS addresses; nothing else is | FakeDNS off |
-| `fakeDnsExclude` | Names *not* to answer with FakeDNS; everything else is | FakeDNS off |
+| `fakeDnsInclude` | Domains to answer with FakeDNS addresses; nothing else is | FakeDNS off |
+| `fakeDnsExclude` | Domains *not* to answer with FakeDNS; everything else is | FakeDNS off |
+
+Each entry covers that domain and every name under it, compared label by
+label and ignoring case: `example.com` covers `www.example.com`, not
+`notexample.com` or `example.com.evil.net`. `*` covers every name. Entries
+used to match anywhere in the name; a keyword such as `google` now matches
+only a domain called `google`.
 | `wintun` | Path to `wintun.dll` (Windows) | |
 | `dnsServers` | DNS servers to assign to the device (Windows) | |
 | `tun2socks` | Accepted and ignored | |

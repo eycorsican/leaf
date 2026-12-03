@@ -196,23 +196,10 @@ impl FakeDnsImpl {
     }
 
     fn accept(&self, domain: &str) -> bool {
+        let matched = self.filters.iter().any(|f| matches_domain(domain, f));
         match self.mode {
-            FakeDnsMode::Exclude => {
-                for d in &self.filters {
-                    if domain.contains(d) || d == "*" {
-                        return false;
-                    }
-                }
-                true
-            }
-            FakeDnsMode::Include => {
-                for d in &self.filters {
-                    if domain.contains(d) || d == "*" {
-                        return true;
-                    }
-                }
-                false
-            }
+            FakeDnsMode::Exclude => !matched,
+            FakeDnsMode::Include => matched,
         }
     }
 
@@ -223,6 +210,28 @@ impl FakeDnsImpl {
     fn ip_to_u32(ip: &Ipv4Addr) -> u32 {
         u32::from_be_bytes(ip.octets())
     }
+}
+
+/// Whether `filter` covers `domain`: the name itself or any name under it,
+/// compared label by label and without regard to case. `*` covers every name.
+///
+/// Filters used to match anywhere in the name, so one written for
+/// `example.com` also covered `notexample.com` and `example.com.evil.net`,
+/// which a filter that decides where a name is resolved must not.
+fn matches_domain(domain: &str, filter: &str) -> bool {
+    let filter = filter.trim().trim_matches('.');
+    if filter == "*" {
+        return true;
+    }
+    if filter.is_empty() {
+        return false;
+    }
+    let domain = domain.trim_end_matches('.');
+    if domain.len() < filter.len() {
+        return false;
+    }
+    let (head, tail) = domain.split_at(domain.len() - filter.len());
+    tail.eq_ignore_ascii_case(filter) && (head.is_empty() || head.ends_with('.'))
 }
 
 #[cfg(test)]
@@ -243,5 +252,27 @@ mod tests {
         let ip1 = FakeDnsImpl::ip_to_u32(&ip);
         let ip2 = 2130706433u32;
         assert_eq!(ip1, ip2);
+    }
+
+    #[test]
+    fn filters_match_a_domain_and_what_is_under_it() {
+        assert!(matches_domain("example.com", "example.com"));
+        assert!(matches_domain("www.Example.COM", "example.com"));
+        assert!(matches_domain("a.b.example.com", ".example.com"));
+        assert!(matches_domain("anything.test", "*"));
+        assert!(!matches_domain("notexample.com", "example.com"));
+        assert!(!matches_domain("example.com.evil.net", "example.com"));
+        assert!(!matches_domain("example.co", "example.com"));
+        assert!(!matches_domain("example.com", ""));
+    }
+
+    #[test]
+    fn include_and_exclude_use_the_same_match() {
+        let include = FakeDnsImpl::new(FakeDnsMode::Include, vec!["example.com".into()]);
+        assert!(include.accept("www.example.com"));
+        assert!(!include.accept("example.com.evil.net"));
+        let exclude = FakeDnsImpl::new(FakeDnsMode::Exclude, vec!["example.com".into()]);
+        assert!(!exclude.accept("www.example.com"));
+        assert!(exclude.accept("notexample.com"));
     }
 }
