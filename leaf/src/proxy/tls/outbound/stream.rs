@@ -128,7 +128,7 @@ impl Handler {
     fn build_rustls_config(
         alpns: &[String],
         certificate: Option<&String>,
-        certificate_key: Option<&String>,
+        _certificate_key: Option<&String>,
         insecure: bool,
         ech_config_list: Option<&str>,
     ) -> Result<Arc<ClientConfig>> {
@@ -191,15 +191,7 @@ impl Handler {
             let builder = builder
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(dangerous::NotVerified));
-            if certificate.is_some() {
-                if certificate_key.is_some() {
-                    builder.with_no_client_auth()
-                } else {
-                    builder.with_no_client_auth()
-                }
-            } else {
-                builder.with_no_client_auth()
-            }
+            builder.with_no_client_auth()
         } else {
             builder.with_root_certificates(roots).with_no_client_auth()
         };

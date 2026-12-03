@@ -489,7 +489,7 @@ The TLS transport.
 | `alpn` | ALPN protocols to offer, e.g. `["http/1.1"]` | none offered |
 | `certificate` | Trust these CA certificates (path or inline PEM) *instead of* the bundled public roots | bundled public roots |
 | `rawCertificate` | The same as a list of PEM lines | |
-| `certificateKey`, `rawCertificateKey` | Accepted and unused: there is no client certificate | |
+| `certificateKey`, `rawCertificateKey` | Refused: there is no client certificate, and a key would only look like one | |
 | `insecure` | Skip certificate verification | `false` |
 | `ech` | Use Encrypted Client Hello, with the config list looked up in DNS (`HTTPS` record) | `false` |
 | `echConfigList` | A fixed ECH config list (base64), used when the lookup fails or is disabled | none |
@@ -532,7 +532,7 @@ A QUIC transport to a server.
 | `address`, `port` | The server | required |
 | `serverName` | Name to verify the certificate against | `address` |
 | `certificate`, `rawCertificate` | CA to trust instead of the public roots | public roots |
-| `certificateKey`, `rawCertificateKey` | Accepted and unused | |
+| `certificateKey`, `rawCertificateKey` | Refused, as for `tls` | |
 | `alpn` | ALPN protocols | none |
 
 ### `amux`
