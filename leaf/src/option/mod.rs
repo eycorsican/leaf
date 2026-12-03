@@ -287,6 +287,14 @@ lazy_static! {
         get_env_var_or("OUTBOUND_DIAL_TIMEOUT", 8)
     };
 
+    /// Seconds an outbound's protocol handshake may take once its connection
+    /// is up, `0` for no limit. Without one, a server that accepts and never
+    /// answers holds the session, and every plugin instance in its chain, for
+    /// as long as the server stays up.
+    pub static ref OUTBOUND_HANDSHAKE_TIMEOUT: u64 = {
+        get_env_var_or("OUTBOUND_HANDSHAKE_TIMEOUT", 30)
+    };
+
     pub static ref OUTBOUND_DIAL_ORDER: crate::proxy::DialOrder = {
         match get_env_var_or("OUTBOUND_DIAL_ORDER", "ordered".to_string()).as_str() {
             "random" => crate::proxy::DialOrder::Random,

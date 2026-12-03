@@ -24,6 +24,11 @@ impl OutboundStreamHandler for Handler {
         OutboundConnect::Unknown
     }
 
+    fn bounds_own_handshake(&self) -> bool {
+        let a = &self.actors[self.selected.load(Ordering::Relaxed)];
+        a.stream().map(|h| h.bounds_own_handshake()).unwrap_or(false)
+    }
+
     async fn handle<'a>(
         &'a self,
         sess: &'a Session,

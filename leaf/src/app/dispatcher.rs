@@ -85,6 +85,19 @@ impl OutboundDatagram for HealthcheckUdpDatagram {
     }
 }
 
+/// Runs an outbound's handshake, bounded by `OUTBOUND_HANDSHAKE_TIMEOUT`
+/// unless the handler bounds its own attempts.
+async fn handshake<T>(
+    bounds_own: bool,
+    handshake: impl std::future::Future<Output = io::Result<T>>,
+) -> io::Result<T> {
+    if bounds_own {
+        handshake.await
+    } else {
+        crate::proxy::bounded_handshake(handshake).await
+    }
+}
+
 #[inline]
 fn log_request(sess: &Session, outbound_tag: &str, handshake_time: Option<u128>) {
     let hs = handshake_time.map_or("failed".to_string(), |hs| format!("{}ms", hs));
@@ -325,7 +338,7 @@ impl Dispatcher {
                 return;
             }
         };
-        match th.handle(&sess, Some(&mut lhs), stream).await {
+        match handshake(th.bounds_own_handshake(), th.handle(&sess, Some(&mut lhs), stream)).await {
             Ok(mut rhs) => {
                 let elapsed = tokio::time::Instant::now().duration_since(handshake_start);
 
@@ -390,7 +403,8 @@ impl Dispatcher {
 
         let stream =
             crate::proxy::connect_stream_outbound(&sess, self.dns_client.clone(), &h).await?;
-        h.stream()?.handle(&sess, None, stream).await
+        let th = h.stream()?;
+        handshake(th.bounds_own_handshake(), th.handle(&sess, None, stream)).await
     }
 
     #[async_recursion]
@@ -473,7 +487,8 @@ impl Dispatcher {
                 }
             };
 
-        match h.datagram()?.handle(&sess, transport).await {
+        let dh = h.datagram()?;
+        match handshake(dh.bounds_own_handshake(), dh.handle(&sess, transport)).await {
             Ok(mut d) => {
                 let elapsed = tokio::time::Instant::now().duration_since(handshake_start);
 
