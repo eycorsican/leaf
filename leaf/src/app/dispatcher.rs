@@ -89,6 +89,18 @@ impl OutboundDatagram for HealthcheckUdpDatagram {
 fn log_request(sess: &Session, outbound_tag: &str, handshake_time: Option<u128>) {
     let hs = handshake_time.map_or("failed".to_string(), |hs| format!("{}ms", hs));
     let network = sess.network.to_string();
+
+    // Who connected where is the user's browsing history, so it only goes to
+    // the log at debug level, which an operator has to ask for. Routine logs
+    // keep what is needed to see that routing works.
+    if !tracing::enabled!(tracing::Level::DEBUG) {
+        info!(
+            "handled proto={} in={} out={} connect={}",
+            network, &sess.inbound_tag, outbound_tag, hs,
+        );
+        return;
+    }
+
     // When the destination is an IP, also show the domain the route was picked for (sniffed
     // from TLS / HTTP / DNS), so IP-only log lines can be traced back to a host.
     let sniffed = if sess.destination.is_domain() {
@@ -101,8 +113,8 @@ fn log_request(sess: &Session, outbound_tag: &str, handshake_time: Option<u128>)
     };
 
     #[cfg(feature = "rule-process-name")]
-    {
-        let process_name = sess
+    let process = {
+        let name = sess
             .process_name
             .as_ref()
             .map(|x| {
@@ -112,32 +124,22 @@ fn log_request(sess: &Session, outbound_tag: &str, handshake_time: Option<u128>)
                     .unwrap_or(x)
             })
             .unwrap_or("");
-        info!(
-            "handled process={} src={} proto={} in={} out={} connect={} dst={}{}",
-            process_name,
-            sess.forwarded_source.unwrap_or_else(|| sess.source.ip()),
-            network,
-            &sess.inbound_tag,
-            outbound_tag,
-            hs,
-            &sess.destination,
-            sniffed,
-        );
-    }
-
+        format!("process={} ", name)
+    };
     #[cfg(not(feature = "rule-process-name"))]
-    {
-        info!(
-            "handled src={} proto={} in={} out={} connect={} dst={}{}",
-            sess.forwarded_source.unwrap_or_else(|| sess.source.ip()),
-            network,
-            &sess.inbound_tag,
-            outbound_tag,
-            hs,
-            &sess.destination,
-            sniffed,
-        );
-    }
+    let process = "";
+
+    debug!(
+        "handled {}src={} proto={} in={} out={} connect={} dst={}{}",
+        process,
+        sess.forwarded_source.unwrap_or_else(|| sess.source.ip()),
+        network,
+        &sess.inbound_tag,
+        outbound_tag,
+        hs,
+        &sess.destination,
+        sniffed,
+    );
 }
 
 pub struct Dispatcher {
