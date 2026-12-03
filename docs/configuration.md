@@ -545,8 +545,8 @@ leaf's multiplexing transport: many connections over a few long-lived ones.
 | `actors` | Transport tags to run each underlying connection through (e.g. `["tls", "ws"]`) | none |
 | `maxAccepts` | Streams per underlying connection before a new one is opened | `8` |
 | `concurrency` | Underlying connections to keep | `2` |
-| `max_recv_bytes` | Retire a connection after receiving this many bytes; `0` never. snake_case only. | `0` |
-| `max_lifetime` | Retire a connection after this many seconds; `0` never. snake_case only. | `0` |
+| `maxRecvBytes` | Retire a connection after receiving this many bytes; `0` never | `0` |
+| `maxLifetime` | Retire a connection after this many seconds; `0` never | `0` |
 
 ### `chain`
 
@@ -917,7 +917,7 @@ used across a network that is watched. The keys:
 | `tls-ech`, `tls-ech-disable-dns-lookup` | `tls.ech`, `tls.echDisableDnsLookup` |
 | `tls-ech-config-list` (or `ech-config-list`) | `tls.echConfigList`, or the name of an `[Ech.name]` section holding it |
 | `ws=true`, `ws-path`, `ws-host` | A `ws` transport; `path` default `/`, `ws-host` its `Host` header |
-| `amux=true`, `amux-max`, `amux-con`, `amux-max-recv`, `amux-max-lifetime` | An `amux` transport carrying the TLS (and WebSocket) connections, with `maxAccepts`, `concurrency`, `max_recv_bytes`, `max_lifetime` |
+| `amux=true`, `amux-max`, `amux-con`, `amux-max-recv`, `amux-max-lifetime` | An `amux` transport carrying the TLS (and WebSocket) connections, with `maxAccepts`, `concurrency`, `maxRecvBytes`, `maxLifetime` |
 | `quic=true` | A `quic` transport instead of TLS, ALPN `http/1.1` |
 | `uuid`, `username` | The VMess or VLESS id |
 | `reality-public-key`, `reality-short-id` | `reality` settings |
