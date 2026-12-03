@@ -1512,13 +1512,46 @@ pub fn to_internal(mut config: Config) -> Result<internal::Config> {
                     }
                 }
                 if let Some(ext_externals) = ext_rule.external.as_mut() {
+                    // An external list that cannot be loaded, or holds
+                    // nothing for its tag, matches nothing. If the rule is
+                    // left with no condition of that kind at all, dropping
+                    // only the list would let the rest of the rule match on
+                    // its own and take traffic it was never meant to.
+                    let (mut site_failed, mut mmdb_failed) = (false, false);
                     for ext_external in ext_externals.drain(0..) {
-                        match external_rule::add_external_rule(&mut rule, &ext_external) {
-                            Ok(_) => (),
-                            Err(e) => {
-                                println!("load external rule failed: {}", e);
-                            }
+                        let domains = rule.domains.len();
+                        let mmdbs = rule.mmdbs.len();
+                        let failed =
+                            match external_rule::add_external_rule(&mut rule, &ext_external) {
+                                Ok(_)
+                                    if rule.domains.len() > domains || rule.mmdbs.len() > mmdbs =>
+                                {
+                                    false
+                                }
+                                Ok(_) => {
+                                    println!("external rule {} matched nothing", ext_external);
+                                    true
+                                }
+                                Err(e) => {
+                                    println!("load external rule failed: {}", e);
+                                    true
+                                }
+                            };
+                        if failed && ext_external.starts_with("site") {
+                            site_failed = true;
                         }
+                        if failed && ext_external.starts_with("mmdb") {
+                            mmdb_failed = true;
+                        }
+                    }
+                    if (site_failed && rule.domains.is_empty())
+                        || (mmdb_failed && rule.mmdbs.is_empty())
+                    {
+                        println!(
+                            "dropping a rule for [{}]: its external rules could not be loaded",
+                            rule.target_tag
+                        );
+                        continue;
                     }
                 }
                 if let Some(ext_port_ranges) = ext_rule.port_range.as_mut() {
@@ -1632,5 +1665,43 @@ mod tests {
             "expected a path under the asset directory, got {}",
             resolved
         );
+    }
+
+    #[cfg(feature = "config-json")]
+    fn rules_for(rule: &str) -> Vec<internal::router::Rule> {
+        let config = format!(
+            r#"{{"outbounds": [{{"tag": "out", "protocol": "direct"}}],
+                "router": {{"rules": [{}]}}}}"#,
+            rule
+        );
+        let config = crate::config::json::from_string(&config).unwrap();
+        config
+            .router
+            .into_option()
+            .map(|r| r.rules)
+            .unwrap_or_default()
+    }
+
+    /// A rule whose external list cannot be loaded must not shrink to its
+    /// other conditions: this one would otherwise take every TCP connection.
+    #[cfg(feature = "config-json")]
+    #[test]
+    fn a_rule_whose_external_list_is_missing_is_dropped() {
+        let rules = rules_for(
+            r#"{"external": ["site:/nonexistent/site.dat:cn"], "network": ["tcp"], "target": "out"}"#,
+        );
+        assert!(rules.is_empty(), "kept {:?}", rules);
+    }
+
+    /// Domains given directly are alternatives to the external list, so the
+    /// rule still stands on them.
+    #[cfg(feature = "config-json")]
+    #[test]
+    fn a_missing_external_list_leaves_the_other_domains() {
+        let rules = rules_for(
+            r#"{"external": ["site:/nonexistent/site.dat:cn"], "domain": ["example.com"], "network": ["tcp"], "target": "out"}"#,
+        );
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].domains.len(), 1);
     }
 }
