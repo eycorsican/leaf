@@ -8,10 +8,15 @@
 //! and a release build, which aborts on panic, took the whole client down with
 //! it: every other user's connections included.
 //!
+//! A reply that fails authentication is cheaper still: it needs no key, only
+//! the client's address, and it must cost no more than itself either. The host
+//! used to end the whole association on any reply the engine refused, so one
+//! forged packet stopped every reply after it.
+//!
 //! The server here is a stand-in that speaks Shadowsocks AEAD UDP with leaf's
-//! own codec, echoes what it is sent, and answers a request for a malformed
-//! reply with one. The plugin is the release build whatever profile the run
-//! uses, since a debug build unwinds and its panic guard would hide the abort.
+//! own codec, echoes what it is sent, and answers a request for a bad reply
+//! with one. The plugin is the release build whatever profile the run uses,
+//! since a debug build unwinds and its panic guard would hide the abort.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -45,6 +50,10 @@ const DESTINATION: SocketAddr = SocketAddr::new(
 /// `payload[MALFORMED.len()]`.
 const MALFORMED: &[u8] = b"malformed:";
 
+/// A request payload that asks for a reply that is not Shadowsocks at all:
+/// bytes that cannot be authenticated, as anyone could send.
+const FORGED: &[u8] = b"forged";
+
 /// Reply plaintexts whose address is cut short. Both read past the end of the
 /// buffer in the parser the audit reported.
 const MALFORMED_REPLIES: &[&[u8]] = &[
@@ -57,13 +66,16 @@ const MALFORMED_REPLIES: &[&[u8]] = &[
 /// What the plugin reports when it refuses a reply's address.
 const REFUSED: &str = "decoded datagram packet is missing target address";
 
+/// What the plugin reports when a reply fails authentication.
+const UNAUTHENTIC: &str = "decrypt datagram packet failed";
+
 const VERDICT: Duration = Duration::from_secs(10);
 
 pub fn scenarios() -> Vec<Scenario> {
     vec![Scenario::new(
-        "shadowsocks/udp/survives-a-truncated-reply-address",
+        "shadowsocks/udp/survives-bad-replies",
         "shadowsocks",
-        || boxed(survives_truncated_reply_addresses()),
+        || boxed(survives_bad_replies()),
     )
     // Slow for the build, not the case: the release plugin is an LTO build of
     // leaf, which a debug run would otherwise never make.
@@ -98,16 +110,31 @@ impl StandIn {
                     continue;
                 };
                 let payload = &plaintext[target.size()..];
+                // A bad reply goes out first, then the echo straight behind
+                // it with nothing from the client in between: the echo is
+                // only delivered if the bad reply cost nothing but itself.
+                let bad = if payload == FORGED {
+                    // As long as a real reply, so only authentication tells
+                    // them apart.
+                    Some(flow::pseudo_random(64, 0xf0))
+                } else {
+                    match payload.strip_prefix(MALFORMED) {
+                        Some(&[index]) => match MALFORMED_REPLIES.get(index as usize) {
+                            Some(reply) => codec
+                                .encrypt(BytesMut::from(*reply))
+                                .ok()
+                                .map(|c| c.to_vec()),
+                            None => continue,
+                        },
+                        _ => None,
+                    }
+                };
+                if let Some(bad) = bad {
+                    let _ = socket.send_to(&bad, peer).await;
+                }
                 // The echo keeps the request's address as the reply's source,
                 // as a server relaying the destination's answer would.
-                let reply = match payload.strip_prefix(MALFORMED) {
-                    Some(&[index]) => match MALFORMED_REPLIES.get(index as usize) {
-                        Some(reply) => reply.to_vec(),
-                        None => continue,
-                    },
-                    _ => plaintext.to_vec(),
-                };
-                let Ok(ciphertext) = codec.encrypt(BytesMut::from(&reply[..])) else {
+                let Ok(ciphertext) = codec.encrypt(BytesMut::from(&plaintext[..])) else {
                     continue;
                 };
                 let _ = socket.send_to(&ciphertext, peer).await;
@@ -136,15 +163,14 @@ async fn start_client(server: SocketAddr) -> Result<LeafNode> {
         .await
 }
 
-async fn echo(session: &UdpSession, seed: u64) -> Result<()> {
+async fn exchange(session: &UdpSession, payload: &[u8]) -> Result<()> {
     let target = Target::Ip(DESTINATION);
-    let payload = flow::pseudo_random(512, seed);
-    session.send_to(&payload, target.clone()).await?;
+    session.send_to(payload, target.clone()).await?;
     let mut buf = vec![0u8; 64 * 1024];
     let (n, source) = tokio::time::timeout(VERDICT, session.recv_from(&mut buf))
         .await
         .map_err(|_| anyhow::anyhow!("no echo of a {} byte datagram", payload.len()))??;
-    ensure!(buf[..n] == payload[..], "the echo came back altered");
+    ensure!(buf[..n] == *payload, "the echo came back altered");
     ensure!(
         source == target,
         "the echo claimed to come from {:?}, not {:?}",
@@ -152,6 +178,10 @@ async fn echo(session: &UdpSession, seed: u64) -> Result<()> {
         target
     );
     Ok(())
+}
+
+async fn echo(session: &UdpSession, seed: u64) -> Result<()> {
+    exchange(session, &flow::pseudo_random(512, seed)).await
 }
 
 /// Waits until the log mentions `needle` at least `count` times.
@@ -176,29 +206,39 @@ async fn wait_for_count(needle: &str, count: usize) -> Result<()> {
     }
 }
 
-async fn survives_truncated_reply_addresses() -> Result<()> {
+async fn survives_bad_replies() -> Result<()> {
     let server = StandIn::start().await?;
     let node = start_client(server.addr).await?;
     let socks = Socks5::new(node.socks_addr()?);
 
-    // The path works before anything is wrong with it.
-    echo(&socks.udp_associate().await?, 0x55_00).await?;
+    // One association throughout: a bad reply has to cost that reply and
+    // nothing else, the association it arrived on included.
+    let session = socks.udp_associate().await?;
+    echo(&session, 0x55_00).await?;
 
-    // Each malformed reply on an association of its own: the host ends an
-    // association's receive side when its engine refuses a reply, so a
-    // second one sent on the same association would never be decoded.
+    // Each bad reply is followed by the echo of its own request, and the
+    // echo has to arrive.
     for index in 0..MALFORMED_REPLIES.len() {
-        let session = socks.udp_associate().await?;
         let mut request = MALFORMED.to_vec();
         request.push(index as u8);
-        session.send_to(&request, Target::Ip(DESTINATION)).await?;
+        exchange(&session, &request)
+            .await
+            .with_context(|| format!("after malformed reply {}", index))?;
         wait_for_count(REFUSED, index + 1)
             .await
             .with_context(|| format!("malformed reply {} was not refused", index))?;
     }
 
-    // Still here, and still carrying traffic. A client that had aborted would
-    // not get this far: the case's process would be gone.
-    echo(&socks.udp_associate().await?, 0x55_01).await?;
+    exchange(&session, FORGED)
+        .await
+        .context("after the forged reply")?;
+    wait_for_count(UNAUTHENTIC, 1)
+        .await
+        .context("the forged reply was not refused")?;
+
+    // Still here, and still carrying traffic on the same association. A
+    // client that had aborted would not get this far: the case's process
+    // would be gone.
+    echo(&session, 0x55_01).await?;
     node.shutdown().await
 }

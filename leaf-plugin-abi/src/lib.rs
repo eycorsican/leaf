@@ -157,7 +157,8 @@ pub const ENGINE_STATUS_BUFFER_TOO_SMALL: i32 = -2;
 /// help.
 pub const ENGINE_STATUS_UNSUPPORTED: i32 = -3;
 /// The engine failed for a reason of its own. The host turns it into an I/O
-/// error and tears the connection down.
+/// error and tears the connection down -- except from `decode_packet` on an
+/// unreliable datagram transport, where it drops that one frame and goes on.
 pub const ENGINE_STATUS_PLUGIN_FAILURE: i32 = -4;
 
 /// Levels accepted by [`PluginHostLogFn`]. They mirror the host's own levels,
@@ -520,7 +521,11 @@ pub struct DatagramEnginePlugin {
     /// that the host can retry the same input with a larger output buffer.
     ///
     /// Unreliable transports get one whole frame per call and always consume
-    /// all of it.
+    /// all of it. A frame the engine rejects -- one that fails authentication,
+    /// or carries an address it cannot parse -- is reported with
+    /// `ENGINE_STATUS_PLUGIN_FAILURE`, and the host drops that frame alone:
+    /// anyone who can reach the socket can send one, so it must not end the
+    /// session.
     pub decode_packet: Option<
         unsafe extern "C" fn(
             *mut c_void,
