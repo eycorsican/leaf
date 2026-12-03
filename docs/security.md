@@ -177,6 +177,9 @@ runs its code, so use it on builds you were going to deploy anyway. See the
 Go plugins each carry their own Go runtime, and leaf keeps them loaded for the
 life of the process. An application that ships two Go plugins should test
 connections that close during the handshake or with a read or write pending.
+The end-to-end suite does this for the Go TLS and Go Trojan plugins in one
+chain (`plugin-cleanup/all-go/*`), checking that every engine instance is
+destroyed and that leaf still shuts down; `make e2e` runs it.
 
 ## A starting point
 

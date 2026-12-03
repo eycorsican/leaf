@@ -9,6 +9,7 @@ use crate::scenario::{Scenario, Tag};
 
 pub mod abi;
 pub mod blackbox;
+pub mod cleanup;
 pub mod coexist;
 pub mod datagram;
 pub mod differential;
@@ -37,6 +38,7 @@ pub fn all() -> Vec<Scenario> {
         .chain(halfclose::scenarios())
         .chain(protocols::scenarios())
         .chain(shadowsocks::scenarios())
+        .chain(cleanup::scenarios())
         .chain(interop::scenarios())
         .collect();
 
