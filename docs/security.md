@@ -73,7 +73,8 @@ as explicit rules.
 - leaf does not retry a failed connection directly on its own. The application
   might. Check what it does when the proxy is unreachable.
 - `failover` health checks contact `www.google.com` and `1.1.1.1` through every
-  actor on a timer, `direct` included.
+  actor on a timer, `direct` included, unless `healthCheckTcpDestination` and
+  `healthCheckUdpDestination` name somewhere else.
 
 ### TUN
 
