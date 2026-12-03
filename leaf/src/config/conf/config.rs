@@ -433,6 +433,67 @@ where
     }
 }
 
+/// Splits a proxy or group line's parameters at commas. A value in double
+/// quotes is taken whole, commas and all: a password can hold any character.
+fn split_params(text: &str) -> Vec<String> {
+    let mut params = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    for c in text.chars() {
+        match c {
+            // A quote opens only where a value starts -- at the start of a
+            // parameter or right after its `=` -- so one inside a value, as
+            // in `password=ab"cd`, is just a character.
+            '"' if quoted => {
+                quoted = false;
+                current.push(c);
+            }
+            '"' if current.trim().is_empty() || current.trim_end().ends_with('=') => {
+                quoted = true;
+                current.push(c);
+            }
+            ',' if !quoted => params.push(std::mem::take(&mut current)),
+            _ => current.push(c),
+        }
+    }
+    if quoted {
+        // An opening quote that never closes would otherwise take the rest
+        // of the line into one value and drop every parameter after it.
+        // Split that remainder as if it had no quote.
+        let (opened, rest) = current.split_once('"').unwrap_or((current.as_str(), ""));
+        let mut tail: Vec<String> = rest.split(',').map(str::to_string).collect();
+        tail[0] = format!("{}\"{}", opened, tail[0]);
+        params.extend(tail);
+    } else {
+        params.push(current);
+    }
+    params
+        .into_iter()
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
+/// A value without its surrounding double quotes, if it has them.
+fn unquote(value: &str) -> String {
+    let value = value.trim();
+    match value.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
+        Some(inner) => inner.to_string(),
+        None => value.to_string(),
+    }
+}
+
+/// A `key=value` parameter, split at its first `=` so that the value may
+/// hold more of them. A quoted parameter is a positional value, whatever it
+/// contains.
+fn key_value(param: &str) -> Option<(&str, String)> {
+    if param.starts_with('"') {
+        return None;
+    }
+    let (key, value) = param.split_once('=')?;
+    Some((key.trim(), unquote(value)))
+}
+
 fn get_string(text: &str) -> Option<String> {
     if !text.is_empty() {
         Some(text.to_string())
@@ -459,7 +520,7 @@ pub fn from_lines(lines: Vec<io::Result<String>>) -> Result<Config> {
     let env_lines = get_lines_by_section("Env", lines.iter());
     for line in env_lines {
         let parts: Vec<&str> = line
-            .split('=')
+            .splitn(2, '=')
             .map(|s| s.trim_matches('\u{0}'))
             .map(str::trim)
             .collect();
@@ -472,7 +533,7 @@ pub fn from_lines(lines: Vec<io::Result<String>>) -> Result<Config> {
     let mut general = General::default();
     let general_lines = get_lines_by_section("General", lines.iter());
     for line in general_lines {
-        let parts: Vec<&str> = line.split('=').map(str::trim).collect();
+        let parts: Vec<&str> = line.splitn(2, '=').map(str::trim).collect();
         if parts.len() != 2 {
             continue;
         }
@@ -587,11 +648,7 @@ pub fn from_lines(lines: Vec<io::Result<String>>) -> Result<Config> {
             continue;
         }
         proxy.tag = tag.to_string();
-        let params = if let Some(p) = get_char_sep_slice(parts[1], ',') {
-            p
-        } else {
-            continue;
-        };
+        let params = split_params(parts[1]);
         if params.is_empty() {
             // there must be at least one param, i.e. the protocol field
             continue;
@@ -601,12 +658,10 @@ pub fn from_lines(lines: Vec<io::Result<String>>) -> Result<Config> {
         // extract key-value params
         // let params = &params[2..];
         for param in &params {
-            let parts: Vec<&str> = param.split('=').map(str::trim).collect();
-            if parts.len() != 2 {
+            let Some((k, v)) = key_value(param) else {
                 continue;
-            }
-            let k = parts[0];
-            let v = parts[1];
+            };
+            let v = v.as_str();
             if k.is_empty() || v.is_empty() {
                 continue;
             }
@@ -717,7 +772,7 @@ pub fn from_lines(lines: Vec<io::Result<String>>) -> Result<Config> {
             // address and port are required
             continue;
         }
-        proxy.address = Some(params[0].clone());
+        proxy.address = Some(unquote(&params[0]));
         let port = if let Ok(p) = params[1].parse::<u16>() {
             p
         } else {
@@ -726,17 +781,19 @@ pub fn from_lines(lines: Vec<io::Result<String>>) -> Result<Config> {
         proxy.port = Some(port);
 
         // parse positional params
-        let pos_params = &params[2..];
-        for (i, param) in pos_params.iter().enumerate() {
-            if param.contains('=') {
-                continue;
-            }
+        // Counted among themselves: a key=value between two of them does not
+        // shift the ones after it.
+        let pos_params = params[2..]
+            .iter()
+            .filter(|param| key_value(param).is_none())
+            .map(|param| unquote(param));
+        for (i, param) in pos_params.enumerate() {
             match (proxy.protocol.as_str(), i) {
-                ("ss" | "shadowsocks", 0) => proxy.encrypt_method = Some(param.clone()),
-                ("ss" | "shadowsocks", 1) => proxy.password = Some(param.clone()),
-                ("trojan", 0) => proxy.password = Some(param.clone()),
-                ("vmess", 0) => proxy.username = Some(param.clone()),
-                ("vless", 0) => proxy.password = Some(param.clone()),
+                ("ss" | "shadowsocks", 0) => proxy.encrypt_method = Some(param),
+                ("ss" | "shadowsocks", 1) => proxy.password = Some(param),
+                ("trojan", 0) => proxy.password = Some(param),
+                ("vmess", 0) => proxy.username = Some(param),
+                ("vless", 0) => proxy.password = Some(param),
                 _ => (),
             }
         }
@@ -763,11 +820,7 @@ pub fn from_lines(lines: Vec<io::Result<String>>) -> Result<Config> {
             continue;
         }
         group.tag = tag.to_string();
-        let params = if let Some(p) = get_char_sep_slice(parts[1], ',') {
-            p
-        } else {
-            continue;
-        };
+        let params = split_params(parts[1]);
         if params.is_empty() {
             // there must be at least one param, i.e. the protocol field
             continue;
@@ -782,8 +835,8 @@ pub fn from_lines(lines: Vec<io::Result<String>>) -> Result<Config> {
 
         let mut actors = Vec::new();
         for param in params {
-            if !param.contains('=') && !param.is_empty() {
-                actors.push(param.to_string());
+            if key_value(param).is_none() {
+                actors.push(unquote(param));
             }
         }
         if actors.is_empty() {
@@ -793,13 +846,8 @@ pub fn from_lines(lines: Vec<io::Result<String>>) -> Result<Config> {
         group.actors = Some(actors);
 
         for param in params {
-            if param.contains('=') {
-                let parts: Vec<&str> = param.split('=').map(str::trim).collect();
-                if parts.len() != 2 {
-                    continue;
-                }
-                let k = parts[0];
-                let v = parts[1];
+            if let Some((k, v)) = key_value(param) {
+                let v = v.as_str();
                 if k.is_empty() || v.is_empty() {
                     continue;
                 }
@@ -956,7 +1004,7 @@ pub fn from_lines(lines: Vec<io::Result<String>>) -> Result<Config> {
     let mut hosts = HashMap::new();
     let host_lines = get_lines_by_section("Host", lines.iter());
     for line in host_lines {
-        let parts: Vec<&str> = line.split('=').map(str::trim).collect();
+        let parts: Vec<&str> = line.splitn(2, '=').map(str::trim).collect();
         if parts.len() != 2 {
             continue;
         }
@@ -1979,4 +2027,52 @@ where
     let lines = read_lines(path)?.collect();
     let config = from_lines(lines)?;
     to_internal(&config)
+}
+
+#[cfg(test)]
+mod value_tests {
+    use super::*;
+
+    fn proxies(conf: &str) -> Vec<Proxy> {
+        let lines: Vec<io::Result<String>> = conf.lines().map(|s| Ok(s.to_string())).collect();
+        from_lines(lines).unwrap().proxy.unwrap_or_default()
+    }
+
+    #[test]
+    fn a_value_keeps_its_equals_signs() {
+        let p = proxies(
+            "[Proxy]\nSS = ss, 1.2.3.4, 8388, encrypt-method=aes-128-gcm, password=c2VjcmV0==\n",
+        );
+        assert_eq!(p[0].password.as_deref(), Some("c2VjcmV0=="));
+    }
+
+    #[test]
+    fn a_quote_inside_a_value_is_just_a_character() {
+        let p = proxies(
+            "[Proxy]\nT = trojan, 1.2.3.4, 443, password=ab\"cd, sni=example.com\nU = trojan, 1.2.3.4, 443, password=\"open, sni=example.org\n",
+        );
+        assert_eq!(p[0].password.as_deref(), Some("ab\"cd"));
+        assert_eq!(p[0].sni.as_deref(), Some("example.com"));
+        // An opening quote that never closes takes nothing after it.
+        assert_eq!(p[1].password.as_deref(), Some("\"open"));
+        assert_eq!(p[1].sni.as_deref(), Some("example.org"));
+    }
+
+    #[test]
+    fn a_quoted_value_keeps_its_commas() {
+        let p = proxies(
+            "[Proxy]\nSS = ss, 1.2.3.4, 8388, aes-128-gcm, \"a,b=c\"\nT = trojan, 1.2.3.4, 443, password=\"x,y\", sni=example.com\n",
+        );
+        assert_eq!(p[0].encrypt_method.as_deref(), Some("aes-128-gcm"));
+        assert_eq!(p[0].password.as_deref(), Some("a,b=c"));
+        assert_eq!(p[1].password.as_deref(), Some("x,y"));
+        assert_eq!(p[1].sni.as_deref(), Some("example.com"));
+    }
+
+    #[test]
+    fn positional_values_are_counted_without_the_named_ones() {
+        let p = proxies("[Proxy]\nSS = ss, 1.2.3.4, 8388, aes-128-gcm, prefix=x, secret\n");
+        assert_eq!(p[0].encrypt_method.as_deref(), Some("aes-128-gcm"));
+        assert_eq!(p[0].password.as_deref(), Some("secret"));
+    }
 }
