@@ -991,13 +991,7 @@ pub fn from_lines(lines: Vec<io::Result<String>>) -> Result<Config> {
                         group.cache_timeout = i;
                     }
                     "last-resort" => {
-                        // Not implemented. Ignoring it fails closed: with
-                        // every actor down the connection fails rather
-                        // than going elsewhere.
-                        println!(
-                            "[{}] last-resort is not supported and is ignored: when every actor is down, connections fail",
-                            group.tag
-                        );
+                        group.last_resort = Some(v.to_owned());
                     }
                     "health-check-timeout" => {
                         let i = v.parse().ok();
@@ -1628,6 +1622,7 @@ pub fn to_common(conf: &Config) -> Result<common::Config> {
                         settings: common::OutboundSettings::FailOver {
                             settings: Some(common::FailOverOutboundSettings {
                                 actors: ext_proxy_group.actors.clone(),
+                                last_resort: ext_proxy_group.last_resort.clone(),
                                 fail_timeout: ext_proxy_group.fail_timeout,
                                 health_check: ext_proxy_group.health_check,
                                 health_check_timeout: ext_proxy_group.health_check_timeout,
@@ -2198,8 +2193,18 @@ mod value_tests {
         let parse = |conf: &str| from_lines(conf.lines().map(|s| Ok(s.to_string())).collect());
         assert!(parse("[General]\ndns-interface = en0\n").is_err());
         assert!(parse("[Proxy]\nT = trojan, 1.2.3.4, 443, pw, interface=en0\n").is_err());
-        assert!(
-            parse("[Proxy]\nA = direct\n[Proxy Group]\nG = failover, A, last-resort=A\n").is_ok()
+    }
+
+    #[test]
+    fn last_resort_is_passed_on() {
+        let lines = "[Proxy]\nA = direct\n[Proxy Group]\nG = failover, A, last-resort=A\n"
+            .lines()
+            .map(|s| Ok(s.to_string()))
+            .collect();
+        let config = from_lines(lines).unwrap();
+        assert_eq!(
+            config.proxy_group.unwrap()[0].last_resort.as_deref(),
+            Some("A")
         );
     }
 }
