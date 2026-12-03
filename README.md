@@ -13,6 +13,16 @@
 A versatile and efficient proxy framework.
 </p>
 
+## Documentation
+
+- [Configuration reference](docs/configuration.md): every option, what it
+  accepts, and what happens when it is left out.
+- [Privacy, security and censorship](docs/security.md): which choices keep
+  traffic behind the proxy, how the protocols compare on filtered networks,
+  and a configuration to start from.
+- [Examples](examples/README.md): what each example is for, and what to change
+  before deploying one.
+
 ## Supported Protocols
 
 ### Proxy Protocols
@@ -49,7 +59,7 @@ A versatile and efficient proxy framework.
 
 | Mechanism | Inbound | Outbound | Notes |
 |---|---|---|---|
-| TUN | ✅ | ❌ | Linux, macOS, Windows, iOS, Android; lwip, smoltcp |
+| TUN | ✅ | ❌ | Linux, macOS, Windows, iOS, Android |
 | NF | ✅ | ❌ | Windows, [NetFilter SDK](https://netfiltersdk.com/) |
 | TPROXY | ❌ | ❌ | Linux; Coming soon |
 
