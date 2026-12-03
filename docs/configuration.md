@@ -863,9 +863,14 @@ A line-based format with `[Section]` headers and `#` comments. Each line
 becomes part of the JSON structure above, so the defaults and warnings there
 apply. Section names are case-insensitive.
 
-**Values cannot contain `=` or `,`.** A `key=value` whose value contains `=`
--- a base64 key, say -- is dropped without a warning, and a `,` splits the
-value. Use the JSON format for such values.
+**Quoting.** In `[Proxy]` and `[Proxy Group]` lines a value in double quotes
+is taken whole: `password="a,b"`, or a positional `"a,b"`. Without quotes, a
+`,` ends the value. A `key=value` is split at its first `=`, so an unquoted
+value may hold more of them -- a base64 key, say -- but a positional value
+that contains `=` must be quoted, or it is read as a `key=value`. A quote
+opens a value only at its start, or right after `key=`; anywhere else, as in
+`password=ab"cd`, it is an ordinary character. A quote that is never closed
+quotes nothing. There is no way to write a `"` inside a quoted value.
 
 ### `[Env]`
 
