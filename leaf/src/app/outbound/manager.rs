@@ -10,7 +10,7 @@ use tokio::sync::RwLock;
 use anyhow::{anyhow, Result};
 use futures::future::AbortHandle;
 use protobuf::Message;
-use tracing::{debug, trace};
+use tracing::{debug, trace, warn};
 
 #[cfg(feature = "outbound-chain")]
 use crate::proxy::chain;
@@ -509,12 +509,29 @@ impl OutboundManager {
                         if actors.is_empty() {
                             continue;
                         }
-                        let last_resort =
-                            if let Some(last_resort_tag) = settings.last_resort.as_ref() {
-                                handlers.get(last_resort_tag).cloned()
-                            } else {
-                                None
-                            };
+                        // Waits for its last resort like for its actors: a
+                        // tag not loaded yet would otherwise be taken for
+                        // none at all, and a group meant to fall back would
+                        // quietly not.
+                        // A tag that names no outbound at all is a mistake, not
+                        // one to wait for: waiting would end with the group
+                        // never loaded.
+                        let last_resort = match settings.last_resort.as_ref() {
+                            Some(last_resort_tag) => match handlers.get(last_resort_tag) {
+                                Some(a) => Some(a.clone()),
+                                None if outbounds.iter().any(|o| &o.tag == last_resort_tag) => {
+                                    continue 'outbounds
+                                }
+                                None => {
+                                    return Err(anyhow!(
+                                        "invalid [{}] outbound settings: last resort [{}] is not an outbound",
+                                        &tag,
+                                        last_resort_tag
+                                    ))
+                                }
+                            },
+                            None => None,
+                        };
                         let (stream, mut stream_abort_handles) = failover::StreamHandler::new(
                             actors.clone(),
                             settings.fail_timeout,
@@ -957,6 +974,18 @@ impl OutboundManager {
                 #[cfg(feature = "outbound-select")]
                 &mut selectors,
             )?;
+        }
+
+        // An outbound still missing here waited for a tag that never loaded,
+        // or is a protocol this build leaves out. Rules that name it find
+        // nothing, so say which.
+        for outbound in outbounds.iter() {
+            if !handlers.contains_key(&outbound.tag) {
+                warn!(
+                    "outbound [{}] ({}) was not loaded: one of the outbounds it uses is missing, or this build does not include the protocol",
+                    &outbound.tag, &outbound.protocol
+                );
+            }
         }
 
         Ok(OutboundManager {
