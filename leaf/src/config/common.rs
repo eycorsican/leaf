@@ -565,6 +565,23 @@ fn validate_non_empty_str(value: &str, field_name: &str, protocol: &str) -> Resu
     Ok(())
 }
 
+/// Outbound TLS has no client certificate, so a key configured for one would
+/// do nothing while the deployer believed the server could tell this client
+/// from any other.
+fn refuse_client_key(
+    certificate_key: &Option<String>,
+    raw_certificate_key: &Option<Vec<String>>,
+    tag: &str,
+) -> Result<()> {
+    if certificate_key.is_some() || raw_certificate_key.is_some() {
+        return Err(anyhow::anyhow!(
+            "invalid [{}] outbound settings: client certificates are not supported, remove certificateKey",
+            tag
+        ));
+    }
+    Ok(())
+}
+
 pub fn to_internal(mut config: Config) -> Result<internal::Config> {
     let mut log = internal::Log::new();
     if let Some(ext_log) = &config.log {
@@ -1179,6 +1196,11 @@ pub fn to_internal(mut config: Config) -> Result<internal::Config> {
                                 "tls outbound",
                             )?;
                         }
+                        refuse_client_key(
+                            &ext_settings.certificate_key,
+                            &ext_settings.raw_certificate_key,
+                            &outbound.tag,
+                        )?;
                         let mut settings = internal::TlsOutboundSettings::new();
                         if let Some(ext_server_name) = &ext_settings.server_name {
                             settings.server_name = ext_server_name.clone();
@@ -1345,6 +1367,11 @@ pub fn to_internal(mut config: Config) -> Result<internal::Config> {
                 } => {
                     outbound.protocol = "quic".to_string();
                     if let Some(ext_settings) = ext_settings {
+                        refuse_client_key(
+                            &ext_settings.certificate_key,
+                            &ext_settings.raw_certificate_key,
+                            &outbound.tag,
+                        )?;
                         let mut settings = internal::QuicOutboundSettings::new();
                         if let Some(ext_address) = &ext_settings.address {
                             settings.address = ext_address.clone();
@@ -1748,5 +1775,19 @@ mod tests {
             internal::VMessOutboundSettings::parse_from_bytes(&config.outbounds[0].settings)
                 .unwrap();
         assert_eq!(settings.security, "aes-128-gcm");
+    }
+
+    #[cfg(feature = "config-json")]
+    #[test]
+    fn an_outbound_client_key_is_refused() {
+        let tls = |extra: &str| {
+            crate::config::json::from_string(&format!(
+                r#"{{"outbounds": [{{"tag": "t", "protocol": "tls", "settings": {{"serverName": "example.com"{}}}}}]}}"#,
+                extra
+            ))
+        };
+        assert!(tls("").is_ok());
+        assert!(tls(r#", "certificateKey": "/etc/leaf/client.key""#).is_err());
+        assert!(tls(r#", "rawCertificateKey": ["-----BEGIN PRIVATE KEY-----"]"#).is_err());
     }
 }
