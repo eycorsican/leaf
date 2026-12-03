@@ -83,7 +83,7 @@ use bytes::BytesMut;
 use libloading::Library;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tracing::{debug, info, warn};
+use tracing::{debug, info, trace, warn};
 
 use crate::{
     proxy::*,
@@ -547,6 +547,9 @@ impl ExternalOutboundStreamHandler for EngineOutboundStreamHandler {
                     format_plugin_error_suffix(detail)
                 )));
             }
+            // Paired with the line Drop writes once destroy_instance has
+            // returned, so a log shows whether every instance was torn down.
+            trace!(plugin = %self.plugin.metadata.name, "stream engine instance created");
             Ok(Box::new(EngineStream::new(
                 stream,
                 Arc::clone(&self.engine),
@@ -609,6 +612,7 @@ impl ExternalOutboundDatagramHandler for EngineOutboundDatagramHandler {
                     format_plugin_error_suffix(detail)
                 )));
             }
+            trace!(plugin = %self.plugin.metadata.name, "datagram engine instance created");
             let destination_override = match &sess.destination {
                 crate::session::SocksAddr::Domain(domain, port) => {
                     Some(crate::session::SocksAddr::Domain(domain.clone(), *port))
@@ -977,6 +981,7 @@ impl Drop for EngineStream {
                 .destroy_instance
                 .expect("validated stream engine destroy_instance"))(self.instance)
         }
+        trace!("stream engine instance destroyed");
     }
 }
 
@@ -993,6 +998,7 @@ impl Drop for EngineDatagramInstance {
                 .destroy_instance
                 .expect("validated datagram engine destroy_instance"))(self.instance)
         }
+        trace!("datagram engine instance destroyed");
     }
 }
 
