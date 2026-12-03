@@ -221,16 +221,16 @@ static void test_greeting_is_ready_before_any_write(void) {
     driver_free(&d);
 }
 
-/* Credentials in args mean both methods are offered, so one configuration works
- * against a server that wants them and one that does not. */
-static void test_greeting_offers_both_methods_with_credentials(void) {
-    current_case = "greeting offers both methods with credentials";
+/* Credentials in args make them the only method offered: offering "none" too
+ * would let the server skip the check the deployer asked for. */
+static void test_greeting_offers_only_credentials_when_configured(void) {
+    current_case = "greeting offers only credentials when configured";
     const uint8_t octets[4] = {127, 0, 0, 1};
     PluginAddress destination = ipv4_destination(octets, 80);
     driver d;
     driver_init(&d, "user:secret", &destination);
     driver_drain(&d);
-    static const uint8_t want[] = {0x05, 0x02, 0x00, 0x02};
+    static const uint8_t want[] = {0x05, 0x01, 0x02};
     expect_wire(&d, want, sizeof(want), "greeting");
     driver_free(&d);
 }
@@ -405,6 +405,7 @@ static void test_a_refusing_server_is_fatal(void) {
         {"wrong version", "", (const uint8_t[]){0x04, 0x00}, 2},
         {"unoffered method", "", (const uint8_t[]){0x05, 0x03}, 2},
         {"credentials not configured", "", (const uint8_t[]){0x05, 0x02}, 2},
+        {"authentication skipped", "u:p", (const uint8_t[]){0x05, 0x00}, 2},
         {"credentials rejected", "u:p", (const uint8_t[]){0x05, 0x02, 0x01, 0x01}, 4},
         {"connection refused",
          "",
@@ -628,7 +629,7 @@ static void test_buffer_survives_partial_reads(void) {
 
 int main(void) {
     test_greeting_is_ready_before_any_write();
-    test_greeting_offers_both_methods_with_credentials();
+    test_greeting_offers_only_credentials_when_configured();
     test_no_auth_handshake_then_session();
     test_domain_destination_travels_as_a_name();
     test_handshake_arriving_one_byte_at_a_time();

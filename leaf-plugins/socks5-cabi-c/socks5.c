@@ -328,10 +328,11 @@ static int build_greeting(buffer* out, int with_userpass) {
     if (!with_userpass) {
         return buffer_append_byte(out, 1) && buffer_append_byte(out, SOCKS_METHOD_NONE);
     }
-    /* Both are offered so that one configuration works against a server that
-     * wants credentials and one that does not. */
-    return buffer_append_byte(out, 2) && buffer_append_byte(out, SOCKS_METHOD_NONE) &&
-           buffer_append_byte(out, SOCKS_METHOD_USERPASS);
+    /* Credentials are the only method offered once they are configured.
+     * Offering "none" beside them would let the server -- or anyone in the
+     * path of an unprotected connection -- skip the check the deployer asked
+     * for, and this client would carry on as if it had happened. */
+    return buffer_append_byte(out, 1) && buffer_append_byte(out, SOCKS_METHOD_USERPASS);
 }
 
 /* The RFC 1929 username and password exchange. */
@@ -400,6 +401,10 @@ static void advance(socks5_engine* engine) {
                 uint8_t method = input[1];
                 buffer_consume(&engine->net_in, 2);
                 if (method == SOCKS_METHOD_NONE) {
+                    if (engine->auth_len != 0) {
+                        mark_fatal(engine, "socks5 server chose an authentication method that was not offered");
+                        return;
+                    }
                     if (!buffer_append(&engine->net_out, engine->request, engine->request_len)) {
                         mark_fatal(engine, "out of memory queueing the socks5 request");
                         return;

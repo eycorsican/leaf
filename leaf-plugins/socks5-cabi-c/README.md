@@ -31,6 +31,9 @@ transparently. There is no datagram engine, so the outbound handles TCP only.
 `args` is empty for a server that wants no authentication, or
 `username:password` for one that wants credentials. The password may contain
 colons; the username may not, since the first colon is the separator.
+With credentials set, username/password is the only method offered, and a
+server that picks "no authentication" anyway is refused: accepting it would
+let the server skip the check the configuration asked for.
 
 ## Building
 
