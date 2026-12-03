@@ -34,7 +34,7 @@ const SS_PASSWORD: &str = "e2e-password";
 const TROJAN_PASSWORD: &str = "e2e-password";
 const SOCKS_USERNAME: &str = "leaf";
 const SOCKS_PASSWORD: &str = "e2e-password";
-const WS_PATH: &str = "/leaf";
+pub(crate) const WS_PATH: &str = "/leaf";
 /// What the sink origin reads before closing; the `peer-closes-first`
 /// behaviour writes exactly this much.
 const SINK_BYTES: usize = 32;
@@ -516,7 +516,7 @@ async fn deploy_tls_chain(tls_stage: Stage, trojan_stage: Stage) -> Result<Deplo
 
 /// The TLS stage layers over the next actor, so it names no endpoint whichever
 /// implementation fills it.
-fn tls_actor(stage: Stage) -> Result<Value> {
+pub(crate) fn tls_actor(stage: Stage) -> Result<Value> {
     Ok(match stage {
         Stage::Native => cfg::tls("tls-out", tls::SERVER_NAME, true),
         Stage::Plugin(fixture) => cfg::plugin(
@@ -530,7 +530,7 @@ fn tls_actor(stage: Stage) -> Result<Value> {
 
 /// The trojan stage is the one that names the server, so it carries the
 /// endpoint in both forms.
-fn trojan_actor(stage: Stage, server: SocketAddr) -> Result<Value> {
+pub(crate) fn trojan_actor(stage: Stage, server: SocketAddr) -> Result<Value> {
     Ok(match stage {
         Stage::Native => cfg::trojan("trojan-out", server, TROJAN_PASSWORD),
         Stage::Plugin(fixture) => cfg::plugin(
