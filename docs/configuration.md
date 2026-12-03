@@ -587,6 +587,7 @@ Uses the first healthy outbound in a list and moves to the next when it fails.
 | Setting | Meaning | Omitted |
 |---|---|---|
 | `actors` | Outbound tags, in order of preference | required |
+| `lastResort` | An outbound tag to use when the last health check found every actor down; a tag that names no outbound is a configuration error. A `direct` last resort sends traffic straight to its destination whenever the proxy is down. | none: connections fail |
 | `failTimeout` | Seconds to wait for a connection before trying the next actor | `4` |
 | `failover` | Move to the next actor when one fails. `false` uses the best by health check only. | `true` |
 | `healthCheck` | Measure the actors in the background | `true` |
@@ -943,8 +944,7 @@ The `failover` keys are the JSON settings in kebab-case: `fail-timeout`,
 `health-check-active`, `health-check-prefers`, `health-check-on-start`,
 `health-check-wait`, `health-check-attempts`,
 `health-check-success-percentage`, `fallback-cache`, `cache-size`,
-`cache-timeout`. `last-resort` is not implemented: leaf prints a warning and
-ignores it, so when every actor is down connections fail.
+`cache-timeout`. `last-resort` is the failover's `lastResort`.
 
 ### `[Rule]`
 

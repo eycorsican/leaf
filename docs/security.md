@@ -67,6 +67,9 @@ as explicit rules.
   the proxy does not answer -- or, for `tryall`, all the time. Leave `direct`
   out of them where a direct request would expose the user: the request then
   fails.
+- A `failover`'s `lastResort` (`last-resort` in `.conf`) is the same choice
+  made separately: set to `direct`, it sends everything directly whenever the
+  health check finds the proxy down.
 - leaf does not retry a failed connection directly on its own. The application
   might. Check what it does when the proxy is unreachable.
 - `failover` health checks contact `www.google.com` and `1.1.1.1` through every
