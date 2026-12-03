@@ -445,6 +445,11 @@ enum DecodedDatagram {
         payload: BytesMut,
         source: crate::session::SocksAddr,
     },
+    /// The engine refused the input: it returned a failure status, or kept
+    /// asking for more room than the host will give. That is the engine's
+    /// verdict on this input, not a broken contract, so what to do with it is
+    /// the transport's call -- see the two receive halves.
+    Refused(io::Error),
 }
 
 fn engine_datagram_transport_type(engine: &DatagramEnginePlugin) -> DatagramTransportType {
@@ -1314,6 +1319,15 @@ impl EngineDatagramInstance {
                     None => break,
                 }
             }
+            // PLUGIN_FAILURE is how the ABI has an engine reject a frame. Any
+            // other status says the engine itself cannot go on -- it was
+            // handed something it cannot use, or does not support the call
+            // -- and that ends the session as before.
+            if rc == ENGINE_STATUS_PLUGIN_FAILURE {
+                return Ok(DecodedDatagram::Refused(
+                    self.datagram_error("decode_packet", rc),
+                ));
+            }
             if rc != ENGINE_STATUS_OK {
                 return Err(self.datagram_error("decode_packet", rc));
             }
@@ -1371,10 +1385,10 @@ impl EngineDatagramInstance {
                 source,
             });
         }
-        Err(io::Error::other(format!(
+        Ok(DecodedDatagram::Refused(io::Error::other(format!(
             "datagram engine decode_packet still reports a buffer of {} bytes as too small",
             capacity
-        )))
+        ))))
     }
 }
 
@@ -1449,11 +1463,20 @@ impl OutboundDatagramRecvHalf for EngineDatagramRecvHalf {
             // An unreliable transport delivers whole frames, so anything that
             // does not decode into a datagram is a damaged packet. Dropping it
             // and waiting for the next one is what a UDP peer would do anyway.
+            //
+            // That includes a frame the engine refuses. Anyone who can reach
+            // this socket can send one -- a frame that fails authentication
+            // needs no key -- so ending the session on a refusal would let a
+            // single forged packet cut off every reply that follows.
             let (payload, source) = match decoded {
                 DecodedDatagram::Packet {
                     payload, source, ..
                 } => (payload, source),
                 DecodedDatagram::NeedMoreInput | DecodedDatagram::Skipped { .. } => continue,
+                DecodedDatagram::Refused(err) => {
+                    debug!("dropping a datagram the engine refused: {}", err);
+                    continue;
+                }
             };
             if payload.len() > buf.len() {
                 // A datagram too big for the caller's buffer is a damaged
@@ -1516,6 +1539,9 @@ impl OutboundDatagramRecvHalf for EngineReliableDatagramRecvHalf {
                     .decode_packet(&self.pending)?;
                 match decoded {
                     DecodedDatagram::NeedMoreInput => break,
+                    // A refused frame cannot be skipped over: the engine said
+                    // nothing about where it ends, so the stream is lost.
+                    DecodedDatagram::Refused(err) => return Err(err),
                     DecodedDatagram::Skipped { consumed } => {
                         let _ = self.pending.split_to(consumed);
                     }
