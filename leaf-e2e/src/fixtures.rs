@@ -23,6 +23,11 @@ pub enum Fixture {
     /// The Rust shadowsocks C ABI plugin (`connect_type = ProxyTcp`, unreliable
     /// datagram engine).
     ShadowsocksCabiRs,
+    /// The same plugin built with the release profile, whatever profile the
+    /// run uses. Release aborts on panic, so a panic the plugin's own guard
+    /// would catch in a debug build takes the whole process down here; a case
+    /// about what a plugin must never panic on has to load this one.
+    ShadowsocksCabiRsRelease,
     /// The Rust TLS C ABI plugin (`connect_type = Next`).
     TlsCabiRs,
     /// The Go TLS C ABI plugin.
@@ -68,6 +73,8 @@ enum Kind {
     CargoCdylib {
         package: &'static str,
         stem: &'static str,
+        /// A cargo profile to build with instead of the run's own.
+        profile: Option<&'static str>,
     },
     /// A Go `c-shared` build rooted at a workspace-relative directory.
     GoCShared {
@@ -123,6 +130,7 @@ enum UpstreamBuild {
 impl Fixture {
     pub const ALL: &'static [Fixture] = &[
         Fixture::ShadowsocksCabiRs,
+        Fixture::ShadowsocksCabiRsRelease,
         Fixture::TlsCabiRs,
         Fixture::TlsCabiGo,
         Fixture::TrojanCabiGo,
@@ -143,6 +151,7 @@ impl Fixture {
     pub fn id(self) -> &'static str {
         match self {
             Fixture::ShadowsocksCabiRs => "shadowsocks-cabi-rs",
+            Fixture::ShadowsocksCabiRsRelease => "shadowsocks-cabi-rs-release",
             Fixture::TlsCabiRs => "tls-cabi-rs",
             Fixture::TlsCabiGo => "tls-cabi-go",
             Fixture::TrojanCabiGo => "trojan-cabi-go",
@@ -199,10 +208,17 @@ impl Fixture {
             Fixture::ShadowsocksCabiRs => Kind::CargoCdylib {
                 package: "shadowsocks-cabi-rs",
                 stem: "shadowsocks_cabi_rs",
+                profile: None,
+            },
+            Fixture::ShadowsocksCabiRsRelease => Kind::CargoCdylib {
+                package: "shadowsocks-cabi-rs",
+                stem: "shadowsocks_cabi_rs",
+                profile: Some("release"),
             },
             Fixture::TlsCabiRs => Kind::CargoCdylib {
                 package: "tls-cabi-rs",
                 stem: "tls_cabi_rs",
+                profile: None,
             },
             Fixture::TlsCabiGo => Kind::GoCShared {
                 dir: "leaf-plugins/tls-cabi-go",
@@ -271,6 +287,7 @@ impl Fixture {
             Fixture::Conformance => Kind::CargoCdylib {
                 package: "conformance-cabi",
                 stem: "conformance_cabi",
+                profile: None,
             },
             Fixture::ConformanceGo => Kind::GoCShared {
                 dir: "leaf-e2e/plugins/conformance-cabi-go",
@@ -355,7 +372,12 @@ impl Fixture {
                 build,
                 exe,
             } => return build_upstream(self, repo, rev, build, exe),
-            Kind::CargoCdylib { package, stem } => {
+            Kind::CargoCdylib {
+                package,
+                stem,
+                profile: wanted,
+            } => {
+                let profile = wanted.map_or(profile, str::to_owned);
                 let mut cmd = cargo();
                 cmd.current_dir(&root)
                     .args(["build", "--profile", &profile, "-p", package]);
