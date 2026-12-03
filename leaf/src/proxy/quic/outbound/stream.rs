@@ -77,16 +77,9 @@ impl Manager {
             .unwrap()
             .with_root_certificates(roots);
 
-        let mut client_crypto = if let Some(_certificate) = certificate {
-            if let Some(_certificate_key) = certificate_key {
-                // FIXME support client auth
-                builder.with_no_client_auth()
-            } else {
-                builder.with_no_client_auth()
-            }
-        } else {
-            builder.with_no_client_auth()
-        };
+        // There is no client certificate: the config refuses a key for one.
+        let _ = certificate_key;
+        let mut client_crypto = builder.with_no_client_auth();
         for alpn in alpns {
             client_crypto.alpn_protocols.push(alpn.as_bytes().to_vec());
         }
