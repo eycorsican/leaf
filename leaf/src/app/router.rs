@@ -455,6 +455,10 @@ impl ConditionOr {
     fn add(&mut self, cond: Box<dyn Condition>) {
         self.conditions.push(cond)
     }
+
+    fn is_empty(&self) -> bool {
+        self.conditions.is_empty()
+    }
 }
 
 impl Condition for ConditionOr {
@@ -489,6 +493,10 @@ impl Router {
             }
 
             if !rr.mmdbs.is_empty() {
+                // One rule's country codes are alternatives, as the values of
+                // every other condition are: an address is in one country,
+                // so requiring all of them would match nothing.
+                let mut countries = ConditionOr::new();
                 for mmdb in rr.mmdbs.iter() {
                     let reader = match mmdb_readers.get(&mmdb.file) {
                         Some(r) => r.clone(),
@@ -504,11 +512,23 @@ impl Router {
                             }
                         },
                     };
-                    cond_and.add(Box::new(MmdbMatcher::new(
+                    countries.add(Box::new(MmdbMatcher::new(
                         reader,
                         mmdb.country_code.clone(),
                     )));
                 }
+                // A country that cannot be looked up matches nothing. Leaving
+                // the condition out instead would let the rest of the rule
+                // match on its own: a rule for one country's TCP traffic
+                // would take all of it.
+                if countries.is_empty() {
+                    warn!(
+                        "dropping a rule for [{}]: none of its geoip databases could be opened",
+                        rr.target_tag
+                    );
+                    continue;
+                }
+                cond_and.add(Box::new(countries));
             }
 
             if !rr.port_ranges.is_empty() {
@@ -707,5 +727,140 @@ mod tests {
 
         sess.destination = SocksAddr::from(("10.0.0.2".parse::<IpAddr>().unwrap(), 80));
         assert!(!m.apply(&sess));
+    }
+
+    /// Builds a MaxMind database in which 1.0.0.0/8 is country `AA` and
+    /// 2.0.0.0/8 is `BB`, and writes it to a file of its own.
+    fn country_db(name: &str) -> String {
+        fn string(out: &mut Vec<u8>, s: &str) {
+            out.push(0x40 | s.len() as u8);
+            out.extend_from_slice(s.as_bytes());
+        }
+        fn uint16(out: &mut Vec<u8>, key: &str, v: u16) {
+            string(out, key);
+            out.push(0xa2);
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+
+        // Data: {"country": {"iso_code": code}} for each country.
+        let mut data = Vec::new();
+        let mut offsets = Vec::new();
+        for code in ["AA", "BB"] {
+            offsets.push(data.len() as u32);
+            data.push(0xe1);
+            string(&mut data, "country");
+            data.push(0xe1);
+            string(&mut data, "iso_code");
+            string(&mut data, code);
+        }
+
+        // A tree over the first octet: seven nodes down each path, the last
+        // one pointing at the country.
+        const EMPTY: u32 = u32::MAX;
+        let mut nodes: Vec<[u32; 2]> = vec![[EMPTY; 2]];
+        let mut leaves = Vec::new();
+        for (octet, offset) in [(1u8, offsets[0]), (2u8, offsets[1])] {
+            let mut node = 0usize;
+            for bit in (0..8).rev() {
+                let side = ((octet >> bit) & 1) as usize;
+                if bit == 0 {
+                    leaves.push((node, side, offset));
+                } else {
+                    if nodes[node][side] == EMPTY {
+                        nodes.push([EMPTY; 2]);
+                        nodes[node][side] = (nodes.len() - 1) as u32;
+                    }
+                    node = nodes[node][side] as usize;
+                }
+            }
+        }
+        let count = nodes.len() as u32;
+        for (node, side, offset) in leaves {
+            nodes[node][side] = count + 16 + offset;
+        }
+        let mut db = Vec::new();
+        for node in &nodes {
+            for record in node {
+                let record = if *record == EMPTY { count } else { *record };
+                db.extend_from_slice(&record.to_be_bytes()[1..]);
+            }
+        }
+        db.extend_from_slice(&[0; 16]);
+        db.extend_from_slice(&data);
+
+        db.extend_from_slice(b"\xab\xcd\xefMaxMind.com");
+        db.push(0xe9);
+        string(&mut db, "node_count");
+        db.push(0xc4);
+        db.extend_from_slice(&count.to_be_bytes());
+        uint16(&mut db, "record_size", 24);
+        uint16(&mut db, "ip_version", 4);
+        string(&mut db, "database_type");
+        string(&mut db, "Test");
+        string(&mut db, "languages");
+        db.extend_from_slice(&[0x00, 0x04]);
+        uint16(&mut db, "binary_format_major_version", 2);
+        uint16(&mut db, "binary_format_minor_version", 0);
+        string(&mut db, "build_epoch");
+        db.extend_from_slice(&[0x08, 0x02]);
+        db.extend_from_slice(&0u64.to_be_bytes());
+        string(&mut db, "description");
+        db.push(0xe0);
+
+        let path =
+            std::env::temp_dir().join(format!("leaf-router-{}-{}.mmdb", name, std::process::id()));
+        std::fs::write(&path, db).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    fn geoip_rule(files_and_codes: &[(&str, &str)], ports: &[&str]) -> Vec<Rule> {
+        let mut rule = config::router::Rule::new();
+        rule.target_tag = "out".to_string();
+        for (file, code) in files_and_codes {
+            let mut mmdb = config::router::rule::Mmdb::new();
+            mmdb.file = file.to_string();
+            mmdb.country_code = code.to_string();
+            rule.mmdbs.push(mmdb);
+        }
+        rule.port_ranges = ports.iter().map(|p| p.to_string()).collect();
+        let mut rules = Vec::new();
+        Router::load_rules(&mut rules, &mut [rule]);
+        rules
+    }
+
+    fn to(ip: &str) -> Session {
+        Session {
+            destination: SocksAddr::from((ip.parse::<std::net::IpAddr>().unwrap(), 443)),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_geoip_codes_in_one_rule_are_alternatives() {
+        let db = country_db("alternatives");
+        let rules = geoip_rule(&[(&db, "aa"), (&db, "BB")], &[]);
+        assert_eq!(rules.len(), 1);
+        assert!(rules[0].apply(&to("1.2.3.4")));
+        assert!(rules[0].apply(&to("2.2.3.4")));
+        assert!(!rules[0].apply(&to("3.2.3.4")));
+        let _ = std::fs::remove_file(db);
+    }
+
+    #[test]
+    fn test_geoip_without_a_database_matches_nothing() {
+        // The port condition alone would match everything; the rule must not
+        // fall back to it.
+        let rules = geoip_rule(&[("/nonexistent/geo.mmdb", "AA")], &["1-65535"]);
+        assert!(rules.iter().all(|rule| !rule.apply(&to("1.2.3.4"))));
+    }
+
+    #[test]
+    fn test_geoip_with_one_missing_database_keeps_the_others() {
+        let db = country_db("partial");
+        let rules = geoip_rule(&[("/nonexistent/geo.mmdb", "BB"), (&db, "AA")], &[]);
+        assert_eq!(rules.len(), 1);
+        assert!(rules[0].apply(&to("1.2.3.4")));
+        assert!(!rules[0].apply(&to("2.2.3.4")));
+        let _ = std::fs::remove_file(db);
     }
 }
