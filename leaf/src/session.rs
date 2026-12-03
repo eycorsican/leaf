@@ -234,6 +234,7 @@ impl SocksAddrPortFirstType {
     const DOMAIN: u8 = 0x2;
 }
 
+#[derive(Debug, Clone, Copy)]
 pub enum SocksAddrWireType {
     PortFirst,
     PortLast,
@@ -555,17 +556,20 @@ impl TryFrom<(&[u8], SocksAddrWireType)> for SocksAddr {
                     Ok(Self::Ip((ip, port).into()))
                 }
                 SocksAddrPortLastType::DOMAIN => {
-                    if buf.is_empty() {
+                    // Type byte, length byte, the name, then a two-byte port.
+                    let buf = &buf[1..];
+                    let Some(&domain_len) = buf.first() else {
+                        return Err(insuff_bytes());
+                    };
+                    let domain_len = domain_len as usize;
+                    let buf = &buf[1..];
+                    if buf.len() < domain_len + 2 {
                         return Err(insuff_bytes());
                     }
-                    let domain_len = buf[1] as usize;
-                    if buf.len() < 1 + domain_len + 2 {
-                        return Err(insuff_bytes());
-                    }
-                    let domain = String::from_utf8(buf[2..domain_len + 2].to_vec())
+                    let domain = String::from_utf8(buf[..domain_len].to_vec())
                         .map_err(|e| io::Error::other(format!("invalid domain: {}", e)))?;
                     let mut port_bytes = [0u8; 2];
-                    port_bytes.copy_from_slice(&buf[domain_len + 2..domain_len + 4]);
+                    port_bytes.copy_from_slice(&buf[domain_len..domain_len + 2]);
                     let port = u16::from_be_bytes(port_bytes);
                     Ok(Self::Domain(domain, port))
                 }
@@ -615,5 +619,100 @@ impl TryFrom<(&[u8], SocksAddrWireType)> for SocksAddr {
                 _ => Err(io::Error::other("invalid address type")),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::BytesMut;
+    use std::net::SocketAddr;
+
+    fn samples() -> Vec<SocksAddr> {
+        vec![
+            SocksAddr::Ip("1.2.3.4:80".parse().unwrap()),
+            SocksAddr::Ip("[2001:db8::1]:443".parse().unwrap()),
+            SocksAddr::Domain("example.com".to_string(), 8080),
+            SocksAddr::Domain("a".to_string(), 1),
+        ]
+    }
+
+    fn port_last(addr: &SocksAddr) -> Vec<u8> {
+        let mut buf = BytesMut::new();
+        addr.write_buf(&mut buf, SocksAddrWireType::PortLast);
+        buf.to_vec()
+    }
+
+    // The layout the slice parser reads for PortFirst: type, port, address.
+    // write_buf puts the port before the type (VMess's request layout), so
+    // the two are not each other's inverse and this is built by hand.
+    fn port_first(addr: &SocksAddr) -> Vec<u8> {
+        let mut buf = Vec::new();
+        match addr {
+            SocksAddr::Ip(SocketAddr::V4(a)) => {
+                buf.push(SocksAddrPortFirstType::V4);
+                buf.extend_from_slice(&a.port().to_be_bytes());
+                buf.extend_from_slice(&a.ip().octets());
+            }
+            SocksAddr::Ip(SocketAddr::V6(a)) => {
+                buf.push(SocksAddrPortFirstType::V6);
+                buf.extend_from_slice(&a.port().to_be_bytes());
+                buf.extend_from_slice(&a.ip().octets());
+            }
+            SocksAddr::Domain(d, port) => {
+                buf.push(SocksAddrPortFirstType::DOMAIN);
+                buf.extend_from_slice(&port.to_be_bytes());
+                buf.push(d.len() as u8);
+                buf.extend_from_slice(d.as_bytes());
+            }
+        }
+        buf
+    }
+
+    fn encodings() -> Vec<(SocksAddrWireType, SocksAddr, Vec<u8>)> {
+        let mut out = Vec::new();
+        for addr in samples() {
+            let bytes = port_last(&addr);
+            out.push((SocksAddrWireType::PortLast, addr, bytes));
+        }
+        for addr in samples() {
+            let bytes = port_first(&addr);
+            out.push((SocksAddrWireType::PortFirst, addr, bytes));
+        }
+        out
+    }
+
+    #[test]
+    fn parses_a_complete_address() {
+        for (wire, addr, bytes) in encodings() {
+            assert_eq!(bytes.len(), addr.size());
+            let parsed = SocksAddr::try_from((&bytes[..], wire)).unwrap();
+            assert_eq!(parsed, addr);
+        }
+    }
+
+    // Every truncation of a valid address must be refused, never read past
+    // the end: in a release build a panic here aborts the whole process.
+    #[test]
+    fn refuses_every_truncated_address() {
+        for (wire, addr, bytes) in encodings() {
+            for len in 0..bytes.len() {
+                assert!(
+                    SocksAddr::try_from((&bytes[..len], wire)).is_err(),
+                    "{:?} {:?} accepted at {} of {} bytes",
+                    wire,
+                    addr,
+                    len,
+                    bytes.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn refuses_a_domain_one_byte_short_of_its_port() {
+        // Type, length 1, "a", and one byte of the port.
+        let buf = [SocksAddrPortLastType::DOMAIN, 1, b'a', 0];
+        assert!(SocksAddr::try_from((&buf[..], SocksAddrWireType::PortLast)).is_err());
     }
 }
