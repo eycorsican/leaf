@@ -72,7 +72,9 @@ const (
 	// all, so retrying cannot help.
 	StatusUnsupported Status = C.LEAF_ENGINE_STATUS_UNSUPPORTED
 	// StatusPluginFailure reports a failure of the engine's own. The host turns
-	// it into an I/O error and tears the connection down.
+	// it into an I/O error and tears the connection down, except from a
+	// DecodePacket on an unreliable datagram transport, where it drops that
+	// one frame and goes on.
 	StatusPluginFailure Status = C.LEAF_ENGINE_STATUS_PLUGIN_FAILURE
 )
 

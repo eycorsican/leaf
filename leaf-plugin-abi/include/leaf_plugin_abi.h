@@ -55,7 +55,9 @@
  *                         times before giving up on the engine.
  *   UNSUPPORTED        -- not implemented at all; retrying cannot help.
  *   PLUGIN_FAILURE     -- the engine failed for its own reasons. The host turns
- *                         it into an I/O error and tears the connection down. */
+ *                         it into an I/O error and tears the connection down,
+ *                         except from decode_packet on an unreliable datagram
+ *                         transport, where it drops that one frame. */
 #define LEAF_ENGINE_STATUS_OK 0
 #define LEAF_ENGINE_STATUS_INVALID_ARGUMENT -1
 #define LEAF_ENGINE_STATUS_BUFFER_TOO_SMALL -2
@@ -337,7 +339,10 @@ typedef struct DatagramEnginePlugin {
      * the host can retry the same input with a larger output buffer.
      *
      * Unreliable transports get one whole frame per call and consume all of
-     * it. */
+     * it. A frame the engine rejects -- failed authentication, an address it
+     * cannot parse -- is reported with LEAF_ENGINE_STATUS_PLUGIN_FAILURE, and
+     * the host drops that frame alone: anyone who can reach the socket can
+     * send one, so it must not end the session. */
     leaf_engine_status_t (*decode_packet)(
         void* instance,
         const uint8_t* input,
