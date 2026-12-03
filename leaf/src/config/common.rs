@@ -285,6 +285,8 @@ pub struct MptpOutboundSettings {
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct FailOverOutboundSettings {
     pub actors: Option<Vec<String>>,
+    #[serde(rename = "lastResort", alias = "last_resort")]
+    pub last_resort: Option<String>,
     #[serde(rename = "failTimeout", alias = "fail_timeout")]
     pub fail_timeout: Option<u32>,
     #[serde(rename = "healthCheck", alias = "health_check")]
@@ -1422,6 +1424,7 @@ pub fn to_internal(mut config: Config) -> Result<internal::Config> {
                         if let Some(ext_actors) = &ext_settings.actors {
                             settings.actors.extend_from_slice(ext_actors);
                         }
+                        settings.last_resort = ext_settings.last_resort.clone();
                         settings.fail_timeout = ext_settings.fail_timeout.unwrap_or(4); // 4 secs
                         settings.health_check = ext_settings.health_check.unwrap_or(true);
                         settings.health_check_timeout =
@@ -1933,6 +1936,19 @@ mod tests {
                     .unwrap();
             assert_eq!((settings.max_recv_bytes, settings.max_lifetime), (1000, 60));
         }
+    }
+
+    #[cfg(feature = "config-json")]
+    #[test]
+    fn failover_last_resort_is_passed_on() {
+        let config = crate::config::json::from_string(
+            r#"{"outbounds": [{"tag": "f", "protocol": "failover", "settings": {"actors": ["a"], "lastResort": "b"}}]}"#,
+        )
+        .unwrap();
+        let settings =
+            internal::FailOverOutboundSettings::parse_from_bytes(&config.outbounds[0].settings)
+                .unwrap();
+        assert_eq!(settings.last_resort.as_deref(), Some("b"));
     }
 }
 
