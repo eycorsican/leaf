@@ -394,7 +394,12 @@ A SOCKS5 proxy.
 | Setting | Meaning | Omitted |
 |---|---|---|
 | `address`, `port` | The proxy | required |
-| `username`, `password` | Credentials | no authentication |
+| `username`, `password` | Credentials. With a username set, username/password is the only method offered, and a server that picks "no authentication" is refused. A password without a username is a configuration error. | no authentication |
+
+UDP is relayed through the address in the server's `UDP ASSOCIATE` reply, or
+the server's own address when that reply is unspecified, and the association
+lasts until the outbound datagram is closed. A UDP reply that cannot be parsed
+is dropped.
 
 **Security.** SOCKS5 has no encryption. The destination and any username and
 password cross the network in the clear, so use it to reach a proxy on the same
