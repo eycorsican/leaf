@@ -17,6 +17,7 @@ pub mod hostile;
 pub mod interop;
 pub mod loader;
 pub mod protocols;
+pub mod shadowsocks;
 pub mod smoke;
 pub mod stress;
 pub mod teardown;
@@ -35,6 +36,7 @@ pub fn all() -> Vec<Scenario> {
         .chain(teardown::scenarios())
         .chain(halfclose::scenarios())
         .chain(protocols::scenarios())
+        .chain(shadowsocks::scenarios())
         .chain(interop::scenarios())
         .collect();
 
