@@ -584,6 +584,15 @@ pub trait OutboundStreamHandler: Send + Sync + Unpin {
     /// communicate with.
     fn connect_addr(&self) -> OutboundConnect;
 
+    /// Whether this handler bounds each attempt of its handshake itself, so
+    /// that the dispatcher should not put `OUTBOUND_HANDSHAKE_TIMEOUT` around
+    /// the whole of it. A failover does: it gives each actor its own time, and
+    /// one overall limit would cut it off before its later actors and its last
+    /// resort.
+    fn bounds_own_handshake(&self) -> bool {
+        false
+    }
+
     /// Handles a session with the given stream. On success, returns a
     /// stream wraps the incoming stream.
     async fn handle<'a>(
@@ -634,6 +643,11 @@ pub trait OutboundDatagramHandler: Send + Sync + Unpin {
     /// Returns the address which the underlying transport should
     /// communicate with.
     fn connect_addr(&self) -> OutboundConnect;
+
+    /// As for [`OutboundStreamHandler::bounds_own_handshake`].
+    fn bounds_own_handshake(&self) -> bool {
+        false
+    }
 
     /// Returns the transport type of this handler.
     fn transport_type(&self) -> DatagramTransportType;
@@ -815,4 +829,27 @@ mod tests {
         }
         assert!(!*option::TCP_INBOUND_ABORT_ON_CLOSE);
     }
+}
+
+/// Bounds an outbound's protocol handshake by `OUTBOUND_HANDSHAKE_TIMEOUT`.
+///
+/// The dial is already bounded; what follows it is not, and a server that
+/// accepts and then says nothing would otherwise hold the session forever.
+/// The client cannot end it either: leaf does not read from the client until
+/// the handshake is done, so it never sees the client leave.
+pub async fn bounded_handshake<T>(
+    handshake: impl std::future::Future<Output = io::Result<T>>,
+) -> io::Result<T> {
+    let limit = *crate::option::OUTBOUND_HANDSHAKE_TIMEOUT;
+    if limit == 0 {
+        return handshake.await;
+    }
+    timeout(Duration::from_secs(limit), handshake)
+        .await
+        .unwrap_or_else(|_| {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("outbound handshake took longer than {}s", limit),
+            ))
+        })
 }

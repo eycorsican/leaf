@@ -108,6 +108,11 @@ impl OutboundDatagramHandler for Handler {
         OutboundConnect::Unknown
     }
 
+    // Each actor has fail_timeout; the last resort is bounded below.
+    fn bounds_own_handshake(&self) -> bool {
+        true
+    }
+
     fn transport_type(&self) -> DatagramTransportType {
         DatagramTransportType::Unknown
     }
@@ -143,13 +148,15 @@ impl OutboundDatagramHandler for Handler {
                 sess.destination,
                 a.tag()
             );
-            return a
-                .datagram()?
-                .handle(
-                    sess,
-                    connect_datagram_outbound(sess, self.dns_client.clone(), a).await?,
-                )
-                .await;
+            return crate::proxy::bounded_handshake(async {
+                a.datagram()?
+                    .handle(
+                        sess,
+                        connect_datagram_outbound(sess, self.dns_client.clone(), a).await?,
+                    )
+                    .await
+            })
+            .await;
         }
 
         for i in schedule {
@@ -211,13 +218,15 @@ impl OutboundDatagramHandler for Handler {
                 sess.destination,
                 a.tag()
             );
-            return a
-                .datagram()?
-                .handle(
-                    sess,
-                    connect_datagram_outbound(sess, self.dns_client.clone(), a).await?,
-                )
-                .await;
+            return crate::proxy::bounded_handshake(async {
+                a.datagram()?
+                    .handle(
+                        sess,
+                        connect_datagram_outbound(sess, self.dns_client.clone(), a).await?,
+                    )
+                    .await
+            })
+            .await;
         }
 
         Err(io::Error::other("all outbound attempts failed"))
