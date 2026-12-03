@@ -1,6 +1,7 @@
 use std::convert::TryFrom;
 use std::io;
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use anyhow::anyhow;
 use async_trait::async_trait;
@@ -11,14 +12,21 @@ use crate::{
     session::{DatagramSource, SocksAddr, SocksAddrWireType},
 };
 
-pub struct Handler;
+pub struct Handler {
+    /// The clients the stream handler authenticated, when the inbound
+    /// requires authentication; datagrams from anyone else are dropped.
+    pub associations: Option<Arc<super::Associations>>,
+}
 
 #[async_trait]
 impl InboundDatagramHandler for Handler {
     async fn handle<'a>(&'a self, socket: AnyInboundDatagram) -> io::Result<AnyInboundTransport> {
         tracing::trace!("handling inbound datagram");
         Ok(InboundTransport::Datagram(
-            Box::new(Datagram { socket }),
+            Box::new(Datagram {
+                socket,
+                associations: self.associations.clone(),
+            }),
             None,
         ))
     }
@@ -26,6 +34,7 @@ impl InboundDatagramHandler for Handler {
 
 pub struct Datagram {
     socket: Box<dyn InboundDatagram>,
+    associations: Option<Arc<super::Associations>>,
 }
 
 impl InboundDatagram for Datagram {
@@ -37,7 +46,7 @@ impl InboundDatagram for Datagram {
     ) {
         let (rh, sh) = self.socket.split();
         (
-            Box::new(DatagramRecvHalf(rh)),
+            Box::new(DatagramRecvHalf(rh, self.associations)),
             Box::new(DatagramSendHalf(sh)),
         )
     }
@@ -47,7 +56,10 @@ impl InboundDatagram for Datagram {
     }
 }
 
-pub struct DatagramRecvHalf(Box<dyn InboundDatagramRecvHalf>);
+pub struct DatagramRecvHalf(
+    Box<dyn InboundDatagramRecvHalf>,
+    Option<Arc<super::Associations>>,
+);
 
 #[async_trait]
 impl InboundDatagramRecvHalf for DatagramRecvHalf {
@@ -57,6 +69,14 @@ impl InboundDatagramRecvHalf for DatagramRecvHalf {
     ) -> ProxyResult<(usize, DatagramSource, SocksAddr)> {
         let mut recv_buf = vec![0u8; buf.len() + 512];
         let (n, src_addr, _) = self.0.recv_from(&mut recv_buf).await?;
+        if let Some(associations) = self.1.as_ref() {
+            if !associations.contains(&src_addr.address.ip()) {
+                return Err(ProxyError::DatagramWarn(anyhow!(
+                    "dropping a datagram from {}, which holds no authenticated association",
+                    src_addr.address
+                )));
+            }
+        }
         if n < 3 {
             return Err(ProxyError::DatagramWarn(anyhow!("Short message")));
         }
@@ -124,7 +144,7 @@ mod tests {
     }
 
     async fn recv(packet: &[u8]) -> ProxyResult<(usize, DatagramSource, SocksAddr)> {
-        let mut half = DatagramRecvHalf(Box::new(OnePacket(Some(packet.to_vec()))));
+        let mut half = DatagramRecvHalf(Box::new(OnePacket(Some(packet.to_vec()))), None);
         let mut buf = vec![0u8; 2048];
         half.recv_from(&mut buf).await
     }
@@ -144,5 +164,32 @@ mod tests {
             .unwrap();
         assert_eq!(n, 2);
         assert_eq!(dst, SocksAddr::Ip("1.2.3.4:80".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn drops_datagrams_from_clients_without_an_association() {
+        let packet = [0, 0, 0, 1, 1, 2, 3, 4, 0, 80, b'h', b'i'];
+        let associations = Arc::new(super::super::Associations::default());
+        let recv_with = |associations: &Arc<super::super::Associations>| {
+            DatagramRecvHalf(
+                Box::new(OnePacket(Some(packet.to_vec()))),
+                Some(Arc::clone(associations)),
+            )
+        };
+        let mut buf = vec![0u8; 2048];
+
+        // OnePacket's datagrams come from 127.0.0.1.
+        let other = associations.open("127.0.0.2".parse().unwrap());
+        assert!(matches!(
+            recv_with(&associations).recv_from(&mut buf).await,
+            Err(ProxyError::DatagramWarn(_))
+        ));
+
+        let association = associations.open("127.0.0.1".parse().unwrap());
+        assert!(recv_with(&associations).recv_from(&mut buf).await.is_ok());
+
+        drop(association);
+        assert!(recv_with(&associations).recv_from(&mut buf).await.is_err());
+        drop(other);
     }
 }

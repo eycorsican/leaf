@@ -1,4 +1,5 @@
 use std::io;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytes::{BufMut, BytesMut};
@@ -13,6 +14,10 @@ use crate::{
 pub struct Handler {
     pub username: Option<String>,
     pub password: Option<String>,
+    /// Shared with the inbound's datagram handler, which relays only for
+    /// clients this handler has authenticated. `None` when the inbound
+    /// requires no authentication, and relays for anyone.
+    pub associations: Option<Arc<super::Associations>>,
 }
 
 impl Handler {
@@ -21,6 +26,16 @@ impl Handler {
         mut sess: Session,
         mut stream: AnyStream,
     ) -> std::io::Result<AnyInboundTransport> {
+        // SOCKS4 has no password, only a user id the client makes up. An
+        // inbound that requires one cannot serve it at all: accepting it would
+        // let any client skip the password by speaking the older protocol.
+        if self.username.is_some() {
+            // VN=0, CD=91 (rejected or failed).
+            stream.write_all(&[0, 91, 0, 0, 0, 0, 0, 0]).await?;
+            return Err(io::Error::other(
+                "socks4 refused: this inbound requires username/password authentication",
+            ));
+        }
         let mut buf = BytesMut::new();
         // CD, DSTPORT, DSTIP
         buf.resize(1 + 2 + 4, 0);
@@ -147,8 +162,9 @@ impl Handler {
             stream.read_exact(&mut buf[..]).await?;
             let password = String::from_utf8_lossy(&buf).to_string();
 
-            if self.username.as_ref().unwrap() == &username
-                && self.password.as_ref().unwrap() == &password
+            // A username with no password is configured as an empty one.
+            if self.username.as_deref() == Some(username.as_str())
+                && self.password.as_deref().unwrap_or("") == password
             {
                 stream.write_all(&[0x01, 0x00]).await?;
             } else {
@@ -201,9 +217,18 @@ impl Handler {
                 buf.put_u8(0x0); // rsv
                 let relay_addr = SocksAddr::from(sess.local_addr);
                 relay_addr.write_buf(&mut buf, SocksAddrWireType::PortLast);
+                // The association lasts as long as the connection that asked
+                // for it, which is what RFC 1928 ties it to. It is open before
+                // the reply goes out: a client may send its first datagram the
+                // moment it reads the reply.
+                let association = self
+                    .associations
+                    .as_ref()
+                    .map(|associations| associations.open(sess.source.ip()));
                 stream.write_all(&buf[..]).await?;
                 tokio::spawn(
                     async move {
+                        let _association = association;
                         let mut buf = [0u8; 1];
                         // TODO explicitly drop resources allocated above before waiting?
                         // if stream.read_exact(&mut buf).await.is_err() {
@@ -240,5 +265,128 @@ impl InboundStreamHandler for Handler {
             0x05 => self.handle_socks5(sess, stream).instrument(span).await,
             v => Err(io::Error::other(format!("unknown socks version {}", v))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn handler(username: Option<&str>, password: Option<&str>) -> Handler {
+        Handler {
+            username: username.map(str::to_owned),
+            password: password.map(str::to_owned),
+            associations: username.map(|_| Arc::new(super::super::Associations::default())),
+        }
+    }
+
+    fn session() -> Session {
+        Session {
+            source: "127.0.0.1:40000".parse().unwrap(),
+            ..Default::default()
+        }
+    }
+
+    /// Runs the handler against a client that writes `request` and then
+    /// waits, returning the handler's result and what it wrote back.
+    async fn run(handler: &Handler, request: &[u8]) -> (io::Result<()>, Vec<u8>) {
+        let (near, mut far) = tokio::io::duplex(4096);
+        far.write_all(request).await.unwrap();
+        let result = handler.handle(session(), Box::new(near)).await.map(|_| ());
+        // The handler has returned and dropped its end, so this reads to EOF.
+        let mut reply = Vec::new();
+        far.read_to_end(&mut reply).await.unwrap();
+        (result, reply)
+    }
+
+    fn socks5_auth(username: &str, password: &str) -> Vec<u8> {
+        let mut request = vec![0x05, 0x01, 0x02, 0x01, username.len() as u8];
+        request.extend_from_slice(username.as_bytes());
+        request.push(password.len() as u8);
+        request.extend_from_slice(password.as_bytes());
+        // CONNECT 1.2.3.4:80
+        request.extend_from_slice(&[0x05, 0x01, 0x00, 0x01, 1, 2, 3, 4, 0, 80]);
+        request
+    }
+
+    #[tokio::test]
+    async fn socks4_cannot_skip_the_password() {
+        // CONNECT 1.2.3.4:80, user id "x".
+        let request = [0x04, 0x01, 0, 80, 1, 2, 3, 4, b'x', 0];
+        let (result, reply) = run(&handler(Some("user"), Some("pass")), &request).await;
+        assert!(result.is_err());
+        assert_eq!(
+            reply[..2],
+            [0, 91],
+            "expected a socks4 rejection, got {:?}",
+            reply
+        );
+    }
+
+    #[tokio::test]
+    async fn socks4_still_works_without_authentication() {
+        let request = [0x04, 0x01, 0, 80, 1, 2, 3, 4, b'x', 0];
+        let (result, reply) = run(&handler(None, None), &request).await;
+        assert!(result.is_ok());
+        assert_eq!(reply[..2], [0, 90]);
+    }
+
+    #[tokio::test]
+    async fn a_username_without_a_password_means_an_empty_one() {
+        let handler = handler(Some("user"), None);
+        let (result, _) = run(&handler, &socks5_auth("user", "")).await;
+        assert!(result.is_ok());
+        let (result, reply) = run(&handler, &socks5_auth("user", "guess")).await;
+        assert!(result.is_err());
+        assert_eq!(
+            reply[2..4],
+            [0x01, 0x01],
+            "expected an auth failure, got {:?}",
+            reply
+        );
+    }
+
+    #[tokio::test]
+    async fn the_wrong_password_is_refused() {
+        let (result, _) = run(
+            &handler(Some("user"), Some("pass")),
+            &socks5_auth("user", "nope"),
+        )
+        .await;
+        assert!(result.is_err());
+        let (result, _) = run(
+            &handler(Some("user"), Some("pass")),
+            &socks5_auth("user", "pass"),
+        )
+        .await;
+        assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn an_association_lasts_while_its_connection_is_open() {
+        let handler = handler(Some("user"), Some("pass"));
+        let associations = handler.associations.clone().unwrap();
+        let ip = session().source.ip();
+
+        let mut request = socks5_auth("user", "pass");
+        // Replace CONNECT with UDP ASSOCIATE 0.0.0.0:0.
+        let len = request.len();
+        request.truncate(len - 10);
+        request.extend_from_slice(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
+
+        let (near, mut far) = tokio::io::duplex(4096);
+        far.write_all(&request).await.unwrap();
+        handler.handle(session(), Box::new(near)).await.unwrap();
+        assert!(associations.contains(&ip));
+
+        // The client closing its control connection ends the association.
+        drop(far);
+        for _ in 0..100 {
+            if !associations.contains(&ip) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the association outlived its control connection");
     }
 }
