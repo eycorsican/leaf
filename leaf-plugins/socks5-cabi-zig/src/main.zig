@@ -300,12 +300,13 @@ fn encodeGreeting(out: []u8, with_userpass: bool) []const u8 {
         out[2] = method_none;
         return out[0..3];
     }
-    // Both are offered so that one configuration works against a server that
-    // wants credentials and one that does not.
-    out[1] = 2;
-    out[2] = method_none;
-    out[3] = method_userpass;
-    return out[0..4];
+    // Credentials are the only method offered once they are configured.
+    // Offering "none" beside them would let the server -- or anyone in the
+    // path of an unprotected connection -- skip the check the deployer asked
+    // for, and this client would carry on as if it had happened.
+    out[1] = 1;
+    out[2] = method_userpass;
+    return out[0..3];
 }
 
 /// The RFC 1929 username and password exchange.
@@ -359,6 +360,10 @@ fn advance(engine: *Engine) void {
                 engine.net_in.consume(2);
                 switch (method) {
                     method_none => {
+                        if (engine.auth_len != 0) {
+                            _ = engine.markFatal("socks5 server chose an authentication method that was not offered");
+                            return;
+                        }
                         engine.net_out.append(engine.request[0..engine.request_len]) catch {
                             _ = engine.markFatal("out of memory queueing the socks5 request");
                             return;
@@ -912,16 +917,16 @@ test "the greeting is ready before any write" {
     try testing.expectEqualSlices(u8, &.{ 0x05, 0x01, 0x00 }, d.wire.items);
 }
 
-// Credentials in args mean both methods are offered, so one configuration works
-// against a server that wants them and one that does not.
-test "the greeting offers both methods when credentials are configured" {
+// Credentials in args make them the only method offered: offering "none" too
+// would let the server skip the check the deployer asked for.
+test "the greeting offers only credentials when they are configured" {
     const octets = [4]u8{ 127, 0, 0, 1 };
     const destination = ipv4Destination(&octets, 80);
     var d = try Driver.init("user:secret", &destination);
     defer d.deinit();
 
     try d.drain();
-    try testing.expectEqualSlices(u8, &.{ 0x05, 0x02, 0x00, 0x02 }, d.wire.items);
+    try testing.expectEqualSlices(u8, &.{ 0x05, 0x01, 0x02 }, d.wire.items);
 }
 
 test "the whole no-auth handshake, then a session" {
@@ -1065,6 +1070,8 @@ test "a refusing server is fatal, with a reason" {
         .{ .args = "", .bytes = &.{ 0x05, 0x03 } },
         .{ .args = "", .bytes = &.{ 0x05, 0x02 } },
         .{ .args = "u:p", .bytes = &.{ 0x05, 0x02, 0x01, 0x01 } },
+        // A server that skips the authentication it was offered.
+        .{ .args = "u:p", .bytes = &.{ 0x05, 0x00 } },
         .{ .args = "", .bytes = &.{ 0x05, 0x00, 0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0 } },
         .{ .args = "", .bytes = &.{ 0x05, 0x00, 0x05, 0x00, 0x00, 0x7f, 0, 0, 0, 0 } },
     };
