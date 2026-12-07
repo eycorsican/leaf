@@ -152,7 +152,11 @@ ctrlc = ["tokio/signal"]
 
 [dependencies]
 # Common
-tokio = { version = "1", features = ["sync", "io-util", "net", "time", "rt", "rt-multi-thread", "macros"] }
+# Held below 1.54: from 1.54.0 the multi-thread runtime keeps every worker
+# busy (100% CPU each) on a loaded proxy server even with no traffic to
+# serve, where 1.53.0 idles at a fraction of that. Cargo.lock is not
+# committed, so without the bound every fresh build picks up the regression.
+tokio = { version = ">=1, <1.54", features = ["sync", "io-util", "net", "time", "rt", "rt-multi-thread", "macros"] }
 protobuf = "3.6"
 thiserror = "1.0"
 futures = "0.3"
