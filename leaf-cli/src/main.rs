@@ -2,6 +2,10 @@ use std::process::exit;
 
 use argh::FromArgs;
 
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 const VERSION: Option<&'static str> = option_env!("CARGO_PKG_VERSION");
 const COMMIT_HASH: Option<&'static str> = option_env!("CFG_COMMIT_HASH");
 const COMMIT_DATE: Option<&'static str> = option_env!("CFG_COMMIT_DATE");
