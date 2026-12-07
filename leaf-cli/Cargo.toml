@@ -31,3 +31,8 @@ features = [
   "inbound-nf",
   "rule-process-name"
 ]
+
+# musl's allocator serializes threads and rarely hands memory back to the
+# kernel, which a long-running static server build pays for in both CPU and RSS.
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc = { version = "0.1", default-features = false }
