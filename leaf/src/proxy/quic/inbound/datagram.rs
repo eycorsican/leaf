@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::{io, pin::Pin};
 
@@ -130,6 +131,22 @@ impl Handler {
         for alpn in alpns {
             crypto.alpn_protocols.push(alpn.as_bytes().to_vec());
         }
+        // Resumption. A resumed handshake skips the certificate signature,
+        // which dominates handshake cost (an RSA-2048 signature is ~1.5 ms of
+        // CPU on a small VM). rustls only keeps 256 sessions by default; a
+        // server with thousands of clients needs far more, plus stateless
+        // tickets for clients whose cache entry was evicted.
+        crypto.session_storage = rustls::server::ServerSessionMemoryCache::new(
+            *crate::option::QUIC_SERVER_SESSION_CACHE_SIZE,
+        );
+        #[cfg(feature = "rustls-tls-aws-lc")]
+        let ticketer = rustls::crypto::aws_lc_rs::Ticketer::new();
+        #[cfg(not(feature = "rustls-tls-aws-lc"))]
+        let ticketer = rustls::crypto::ring::Ticketer::new();
+        match ticketer {
+            Ok(t) => crypto.ticketer = t,
+            Err(e) => warn!("quic: session tickets disabled: {}", e),
+        }
 
         let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(
             quinn::crypto::rustls::QuicServerConfig::try_from(crypto).unwrap(),
@@ -146,9 +163,38 @@ impl Handler {
         )));
         transport_config
             .congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+        // quinn's windows suit one fast peer: a 10 MB send buffer and an
+        // unbounded receive window per connection. A server multiplies them
+        // by every connected client, and slow clients keep the send buffer
+        // full, so bound both.
+        transport_config.send_window(*crate::option::QUIC_SERVER_SEND_WINDOW);
+        transport_config.receive_window(
+            quinn::VarInt::from_u64(*crate::option::QUIC_SERVER_RECEIVE_WINDOW)
+                .unwrap_or(quinn::VarInt::MAX),
+        );
+        transport_config.stream_receive_window(
+            quinn::VarInt::from_u64(*crate::option::QUIC_SERVER_STREAM_RECEIVE_WINDOW)
+                .unwrap_or(quinn::VarInt::MAX),
+        );
         server_config.transport_config(Arc::new(transport_config));
 
         Ok(Self { server_config })
+    }
+}
+
+/// Counts a handshake in progress for as long as it lives.
+struct HandshakeGuard(Arc<AtomicUsize>);
+
+impl HandshakeGuard {
+    fn new(count: Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::Relaxed);
+        Self(count)
+    }
+}
+
+impl Drop for HandshakeGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -156,10 +202,17 @@ async fn handle_conn(
     stream_tx: Sender<(SocketAddr, (SendStream, RecvStream))>,
     remote_addr: SocketAddr,
     conn: quinn::Connecting,
+    handshake: HandshakeGuard,
 ) -> Result<()> {
-    let (conn, _) = conn
+    let (conn, established) = conn
         .into_0rtt()
         .map_err(|_| anyhow!("convert 0rtt failed"))?;
+    // Streams are accepted as 0.5-RTT data, before the handshake is done, so
+    // count the handshake until it actually completes or fails.
+    tokio::spawn(async move {
+        let _ = timeout(Duration::from_secs(10), established).await;
+        drop(handshake);
+    });
     let send_timeout = Duration::from_secs(*crate::option::QUIC_ACCEPT_QUEUE_TIMEOUT);
     trace!("quic handling connection from {}", remote_addr);
     loop {
@@ -186,21 +239,56 @@ impl InboundDatagramHandler for Handler {
     async fn handle<'a>(&'a self, socket: AnyInboundDatagram) -> io::Result<AnyInboundTransport> {
         tracing::trace!("handling inbound datagram");
         let (stream_tx, stream_rx) = channel(*crate::option::QUIC_ACCEPT_CHANNEL_SIZE);
+        let socket = socket.into_std()?;
+        super::super::set_socket_buffers(&socket);
         let endpoint = quinn::Endpoint::new(
             quinn::EndpointConfig::default(),
             Some(self.server_config.clone()),
-            socket.into_std()?,
+            socket,
             Arc::new(quinn::TokioRuntime),
         )
         .map_err(quic_err)?;
+        let handshakes = Arc::new(AtomicUsize::new(0));
+        let max_handshakes = *crate::option::QUIC_SERVER_MAX_HANDSHAKES;
+        let retry_threshold = *crate::option::QUIC_SERVER_RETRY_THRESHOLD;
+        let max_connections = *crate::option::QUIC_SERVER_MAX_CONNECTIONS;
         tokio::spawn(async move {
             while let Some(incoming) = endpoint.accept().await {
+                // Admission control. Every accepted handshake costs a
+                // signature; once they queue up, all of them finish late,
+                // clients time out and reconnect, and the load feeds itself.
+                // Refusing the excess keeps the handshakes in progress fast.
+                let in_flight = handshakes.load(Ordering::Relaxed);
+                if in_flight >= max_handshakes || endpoint.open_connections() >= max_connections {
+                    debug!(
+                        "quic: refusing {} ({} handshakes, {} connections)",
+                        incoming.remote_address(),
+                        in_flight,
+                        endpoint.open_connections()
+                    );
+                    incoming.refuse();
+                    continue;
+                }
+                if retry_threshold > 0
+                    && in_flight >= retry_threshold
+                    && !incoming.remote_address_validated()
+                    && incoming.may_retry()
+                {
+                    // A Retry costs one packet and proves the address before
+                    // any cryptography is spent on it.
+                    if let Err(e) = incoming.retry() {
+                        e.into_incoming().ignore();
+                    }
+                    continue;
+                }
+                let guard = HandshakeGuard::new(handshakes.clone());
                 let stream_tx_c = stream_tx.clone();
                 tokio::spawn(async move {
                     let remote_addr = incoming.remote_address();
                     match incoming.accept() {
                         Ok(connecting) => {
-                            if let Err(e) = handle_conn(stream_tx_c, remote_addr, connecting).await
+                            if let Err(e) =
+                                handle_conn(stream_tx_c, remote_addr, connecting, guard).await
                             {
                                 debug!(
                                     "handle quic connection from {} failed: {}",

@@ -99,6 +99,11 @@ impl Manager {
         )));
         transport_config
             .congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+        transport_config.receive_window(
+            quinn::VarInt::from_u64(*crate::option::QUIC_CLIENT_RECEIVE_WINDOW)
+                .unwrap_or(quinn::VarInt::MAX),
+        );
+        transport_config.send_window(*crate::option::QUIC_CLIENT_SEND_WINDOW);
         client_config.transport_config(Arc::new(transport_config));
 
         Manager {
@@ -158,10 +163,12 @@ impl Manager {
             .new_udp_socket(&crate::option::UNSPECIFIED_BIND_ADDR)
             .instrument(tracing::Span::current())
             .await?;
+        let socket = socket.into_std()?;
+        super::super::set_socket_buffers(&socket);
         let mut endpoint = quinn::Endpoint::new(
             quinn::EndpointConfig::default(),
             None,
-            socket.into_std()?,
+            socket,
             Arc::new(quinn::TokioRuntime),
         )?;
         endpoint.set_default_client_config(self.client_config.clone());

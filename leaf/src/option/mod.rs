@@ -460,3 +460,71 @@ lazy_static! {
         get_env_var_or("DEFAULT_TUN_IPV6_PREFIXLEN", 64)
     };
 }
+
+// QUIC tuning, in a block of its own: one lazy_static! invocation per
+// option list keeps the macro under the default recursion limit.
+lazy_static! {
+    /// Bytes of unacknowledged data a QUIC server keeps per connection. quinn's
+    /// default (10 MB) is sized for one fast peer; a proxy server holds it for
+    /// every slow client at once.
+    pub static ref QUIC_SERVER_SEND_WINDOW: u64 = {
+        get_env_var_or("QUIC_SERVER_SEND_WINDOW", 2 * 1024 * 1024)
+    };
+
+    /// Per-connection receive window of a QUIC server (quinn: unbounded).
+    pub static ref QUIC_SERVER_RECEIVE_WINDOW: u64 = {
+        get_env_var_or("QUIC_SERVER_RECEIVE_WINDOW", 8 * 1024 * 1024)
+    };
+
+    /// Per-stream receive window of a QUIC server (quinn: 1.25 MB).
+    pub static ref QUIC_SERVER_STREAM_RECEIVE_WINDOW: u64 = {
+        get_env_var_or("QUIC_SERVER_STREAM_RECEIVE_WINDOW", 1024 * 1024)
+    };
+
+    /// Handshakes a QUIC server runs at once; more are refused rather than
+    /// queued, so a burst of reconnecting clients cannot slow every handshake
+    /// past the clients' dial timeout.
+    pub static ref QUIC_SERVER_MAX_HANDSHAKES: usize = {
+        get_env_var_or("QUIC_SERVER_MAX_HANDSHAKES", 256)
+    };
+
+    /// In-flight handshakes above which a QUIC server asks unvalidated peers to
+    /// retry from a validated address first. Off (0) by default: under a
+    /// reconnect storm from real clients it cost more CPU per packet than it
+    /// saved; it is meant for address-spoofing floods.
+    pub static ref QUIC_SERVER_RETRY_THRESHOLD: usize = {
+        get_env_var_or("QUIC_SERVER_RETRY_THRESHOLD", 0)
+    };
+
+    /// Connections a QUIC server keeps open at once.
+    pub static ref QUIC_SERVER_MAX_CONNECTIONS: usize = {
+        get_env_var_or("QUIC_SERVER_MAX_CONNECTIONS", 8192)
+    };
+
+    /// TLS sessions a QUIC server remembers for resumption. Resumed handshakes
+    /// skip the certificate signature, the expensive part of a handshake.
+    pub static ref QUIC_SERVER_SESSION_CACHE_SIZE: usize = {
+        get_env_var_or("QUIC_SERVER_SESSION_CACHE_SIZE", 8192)
+    };
+
+    /// Per-connection receive window of a QUIC client (quinn: unbounded).
+    pub static ref QUIC_CLIENT_RECEIVE_WINDOW: u64 = {
+        get_env_var_or("QUIC_CLIENT_RECEIVE_WINDOW", 16 * 1024 * 1024)
+    };
+
+    /// Bytes of unacknowledged data a QUIC client keeps per connection.
+    pub static ref QUIC_CLIENT_SEND_WINDOW: u64 = {
+        get_env_var_or("QUIC_CLIENT_SEND_WINDOW", 4 * 1024 * 1024)
+    };
+
+    /// Socket buffers for QUIC sockets. The kernel default (often 200 KB) drops
+    /// bursts long before quinn sees them; the kernel caps these at
+    /// net.core.rmem_max / wmem_max.
+    pub static ref QUIC_UDP_RECV_BUFFER_SIZE: usize = {
+        get_env_var_or("QUIC_UDP_RECV_BUFFER_SIZE", 8 * 1024 * 1024)
+    };
+
+    pub static ref QUIC_UDP_SEND_BUFFER_SIZE: usize = {
+        get_env_var_or("QUIC_UDP_SEND_BUFFER_SIZE", 4 * 1024 * 1024)
+    };
+}
