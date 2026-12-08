@@ -98,6 +98,44 @@ jobs:
           path: target/debug/e2e-artifacts/
           if-no-files-found: ignore
 
+  # The Go plugin bundle cross-compiled for the platforms it is for, and leaf-ffi
+  # linked against it for iOS. Built, not run: there is no device here, and
+  # plugin-test runs the host build of the same bundle.
+  go-bundle-mobile:
+    runs-on: macos-latest
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: install rust toolchain
+        uses: hecrj/setup-rust-action@v1
+        with:
+          rust-version: stable
+
+      - name: install target
+        run: rustup target add aarch64-apple-ios
+
+      - name: install go toolchain
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+
+      - name: bundle for ios
+        run: scripts/build-go-bundle.sh ios
+
+      - name: bundle for android
+        run: NDK_HOME="$ANDROID_NDK_LATEST_HOME" scripts/build-go-bundle.sh android
+
+      - name: leaf-ffi links the bundle for ios
+        env:
+          IPHONEOS_DEPLOYMENT_TARGET: "13.0"
+        run: |
+          LEAF_GO_BUNDLE_DIR="$PWD/target/go-bundle/ios/iphoneos" \
+            cargo build -p leaf-ffi --release --target aarch64-apple-ios \
+            --no-default-features --features default-aws-lc,plugin-go-bundle
+
   # The reference plugins against the servers people deploy, each built from
   # source at the revision pinned in leaf-e2e/src/fixtures.rs: anytls-go,
   # sing-box (stable and its testing branch), mihomo, and the original

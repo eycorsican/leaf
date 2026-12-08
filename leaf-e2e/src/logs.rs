@@ -60,6 +60,25 @@ fn strip_ansi(line: &str) -> String {
     out
 }
 
+/// The lines logged so far that contain `needle`, with any styling removed.
+/// For asserting that something was not said: call it once the thing that
+/// would have said it is over.
+pub fn lines_containing(needle: &str) -> Result<Vec<String>> {
+    let path = std::env::var(ENV_LOG_FILE).map_err(|_| {
+        anyhow::anyhow!(
+            "no captured log for this case; log assertions need the runner's \
+             child process, so they do not work under --in-process"
+        )
+    })?;
+    let captured = std::fs::read_to_string(&path)
+        .with_context(|| format!("reading the captured log at {}", path))?;
+    Ok(captured
+        .lines()
+        .map(strip_ansi)
+        .filter(|line| line.contains(needle))
+        .collect())
+}
+
 /// Waits for a line containing `needle` and returns it, with any styling
 /// removed.
 ///

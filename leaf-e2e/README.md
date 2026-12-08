@@ -392,9 +392,18 @@ traffic against a stock leaf server, a builtin winning over `path` and over
 fails the case), the fallback for a client without it, and the same descriptor
 validation a library gets.
 
+`builtin/go-bundle/` does the same for the Go plugin bundle, built as the
+shared library Android ships (the `go-bundle` fixture): every plugin it carries
+is handed out by `leafabi_bundle_entry` under its own name, two of them --
+tls-go and trojan-go, in one chain -- carry TCP and UDP to a stock leaf server
+on the bundle's one Go runtime, and the two the config does not name are never
+loaded.
+
 The static link itself is tested in `leaf-ffi`, the binary that does the
 linking:
-`cargo test -p leaf-ffi --lib --features plugin-socks5-c`.
+`cargo test -p leaf-ffi --lib --features plugin-socks5-c`, and, with the
+bundle `scripts/build-go-bundle.sh host` builds,
+`LEAF_GO_BUNDLE_DIR=$PWD/target/go-bundle/host cargo test -p leaf-ffi --lib --features plugin-go-bundle`.
 
 ## Checking by hand
 

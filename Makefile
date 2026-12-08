@@ -1,4 +1,4 @@
-.PHONY: cli cli-dev test e2e soak interop plugin-test plugin-test-san proto-gen
+.PHONY: cli cli-dev test e2e soak interop plugin-test plugin-test-san go-bundle-ios go-bundle-android proto-gen
 
 CFG_COMMIT_HASH := $(shell git rev-parse HEAD | cut -c 1-7)
 export CFG_COMMIT_HASH := $(CFG_COMMIT_HASH)
@@ -43,7 +43,10 @@ interop:
 # for the loader and the wrappers, and each plugin's unit tests, one language at
 # a time. These cover what an end-to-end run cannot reach: a descriptor that
 # lies about its size, a handshake arriving a byte at a time, every way a server
-# can refuse, and the buffer bookkeeping under all of it.
+# can refuse, and the buffer bookkeeping under all of it. The Go plugins run a
+# second time inside the Go bundle, on the dependency versions the bundle
+# settles on, which are the ones a mobile client ships; leaf-ffi then runs with
+# the bundle linked in.
 CC ?= cc
 ABI_INCLUDE := leaf-plugin-abi/include
 
@@ -58,6 +61,11 @@ plugin-test:
 	cd leaf-plugins/trojan-cabi-go && go test ./...
 	cd leaf-plugins/anytls-cabi-go && go test -race ./...
 	cd leaf-plugins/shadowtls-cabi-go && go test -race ./...
+	cd leaf-plugins/go-bundle && go test -tags leafabi_bundle ./... && \
+		go test -race leaf-plugins/anytls-cabi-go/plugin leaf-plugins/shadowtls-cabi-go/plugin \
+		leaf-plugins/tls-cabi-go/plugin leaf-plugins/trojan-cabi-go/plugin
+	scripts/build-go-bundle.sh host
+	LEAF_GO_BUNDLE_DIR=$(CURDIR)/target/go-bundle/host cargo test -p leaf-ffi --lib --features plugin-go-bundle
 	mkdir -p target
 	$(CC) -std=c11 -O1 -g -Wall -Wextra -Werror -fstack-protector-strong \
 		-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 -I$(ABI_INCLUDE) \
@@ -75,6 +83,14 @@ plugin-test-san:
 		-fno-omit-frame-pointer -I$(ABI_INCLUDE) \
 		-o target/socks5_cabi_c_test_san leaf-plugins/socks5-cabi-c/socks5_test.c
 	./target/socks5_cabi_c_test_san
+
+# The Go plugin bundle for the platforms that cannot load a plugin from a file;
+# see scripts/build-go-bundle.sh. android needs NDK_HOME.
+go-bundle-ios:
+	scripts/build-go-bundle.sh ios
+
+go-bundle-android:
+	scripts/build-go-bundle.sh android
 
 proto-gen:
 	./scripts/regenerate_proto_files.sh

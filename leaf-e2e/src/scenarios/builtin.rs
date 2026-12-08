@@ -10,9 +10,16 @@
 //! them, that one with neither says which builtins it does have, and that a
 //! builtin's descriptor is held to the same validation as a library's.
 //!
+//! The `go-bundle/` cases do the same for the Go plugin bundle: every Go
+//! plugin in one library behind one Go runtime, each handed out under its own
+//! name by `leafabi_bundle_entry`. They take the bundle built as a shared
+//! library, which is what Android ships and what a test can open, and check
+//! that two of its plugins carry traffic together while the others are never
+//! loaded.
+//!
 //! The static link itself -- several plugins in one binary, the C one renamed
-//! by `LEAF_PLUGIN_STATIC_NAME` -- is `leaf-ffi`'s to test, since that is the
-//! binary that links them.
+//! by `LEAF_PLUGIN_STATIC_NAME`, the bundle's archive -- is `leaf-ffi`'s to
+//! test, since that is the binary that links them.
 
 use std::time::Duration;
 
@@ -63,7 +70,187 @@ pub fn scenarios() -> Vec<Scenario> {
         .needs([Fixture::Conformance])
         .env(ENV_DESCRIPTOR, "abi-major-lower")
         .timeout(Duration::from_secs(30)),
+        go_bundle("builtin/go-bundle/hands-out-each-plugin-by-name", || {
+            boxed(go_bundle_hands_out_each_plugin_by_name())
+        }),
+        go_bundle(
+            "builtin/go-bundle/two-plugins-carry-tcp-and-udp-and-the-rest-stay-unloaded",
+            || boxed(go_bundle_two_plugins_carry_tcp_and_udp()),
+        ),
     ]
+}
+
+fn go_bundle(id: &str, run: fn() -> crate::scenario::CaseFuture) -> Scenario {
+    Scenario::new(id.to_string(), "builtin", run)
+        .tags([Tag::Plugin, Tag::Go])
+        .needs([Fixture::GoBundle])
+        .timeout(Duration::from_secs(60))
+}
+
+/// What the bundle is built with, and the names it registers them under.
+const GO_BUNDLE_PLUGINS: [&str; 4] = ["anytls", "shadowtls", "tls-go", "trojan-go"];
+
+type BundleCountFn = unsafe extern "C" fn() -> usize;
+type BundleEntryFn = unsafe extern "C" fn(
+    usize,
+    *mut *const std::os::raw::c_char,
+    *mut Option<PluginDescriptorFn>,
+) -> std::os::raw::c_int;
+
+/// Registers every plugin of the Go bundle under its own name, the way
+/// leaf-ffi does for the bundle it links in, and returns the names.
+fn register_go_bundle() -> Result<Vec<String>> {
+    let path = Fixture::GoBundle.path()?;
+    let mut names = Vec::new();
+    // Safety: the fixture is the bundle this suite built, and the symbols are
+    // the two leafgo_bundle.h declares, with the types it gives them.
+    unsafe {
+        let library = libloading::Library::new(&path)
+            .with_context(|| format!("opening {}", path.display()))?;
+        ensure!(
+            library
+                .get::<PluginDescriptorFn>(b"leaf_plugin_get_descriptor\0")
+                .is_err(),
+            "the bundle exports leaf_plugin_get_descriptor, which a plugin linked beside it \
+             could collide with"
+        );
+        let count = *library.get::<BundleCountFn>(b"leafabi_bundle_count\0")?;
+        let entry = *library.get::<BundleEntryFn>(b"leafabi_bundle_entry\0")?;
+        // Linked in, it would be there for the life of the process; so is this.
+        std::mem::forget(library);
+        for index in 0..count() {
+            let mut name = std::ptr::null();
+            let mut get_descriptor = None;
+            ensure!(
+                entry(index, &mut name, &mut get_descriptor) == 0 && !name.is_null(),
+                "leafabi_bundle_entry({}) failed",
+                index
+            );
+            let name = std::ffi::CStr::from_ptr(name).to_str()?.to_string();
+            let get_descriptor =
+                get_descriptor.ok_or_else(|| anyhow!("[{}] has no descriptor function", name))?;
+            host::register_builtin_plugin(&name, get_descriptor)?;
+            names.push(name);
+        }
+    }
+    Ok(names)
+}
+
+/// The bundle reports each of its plugins under its own name, and each name's
+/// descriptor is its own plugin: a client that names one it lacks is told all
+/// four, and the bundle offers no well-known descriptor symbol to collide on.
+async fn go_bundle_hands_out_each_plugin_by_name() -> Result<()> {
+    let mut names = register_go_bundle()?;
+    names.sort();
+    ensure!(
+        names == GO_BUNDLE_PLUGINS,
+        "the bundle hands out {:?}, want {:?}",
+        names,
+        GO_BUNDLE_PLUGINS
+    );
+    no_cache_directory();
+    let conf = format!(
+        "[General]\nsocks-interface = 127.0.0.1\nsocks-port = {}\n\
+         [Plugin]\nx = builtin=not-in-the-bundle\n\
+         [Proxy]\nX = plugin, 127.0.0.1, 9, plugin=x\n\
+         [Rule]\nFINAL, X\n",
+        net::reserve_dual_port()?
+    );
+    let error = Node::start_conf_expecting_failure("client", &conf).await?;
+    for name in GO_BUNDLE_PLUGINS {
+        ensure!(
+            error.contains(name),
+            "the error does not list [{}]: {}",
+            name,
+            error
+        );
+    }
+    Ok(())
+}
+
+/// Two plugins of one bundle in one chain -- TLS from tls-go, Trojan from
+/// trojan-go -- against leaf's own server, over TCP and UDP. They share the
+/// bundle's Go runtime, which is the arrangement a mobile client runs, and the
+/// two the config does not name are never loaded.
+async fn go_bundle_two_plugins_carry_tcp_and_udp() -> Result<()> {
+    const TROJAN_PASSWORD: &str = "go-bundle-password";
+    register_go_bundle()?;
+    no_cache_directory();
+    let certificate = crate::tls::self_signed()?;
+    let tcp_origin = Origin::tcp_echo().await?;
+    let udp_origin = Origin::udp_echo().await?;
+
+    let server_port = net::reserve_dual_port()?;
+    let server = Node::new("server")
+        .inbound(cfg::chain_inbound(
+            "chain-in",
+            server_port,
+            &["tls-in", "trojan-in"],
+        ))
+        .inbound(cfg::tls_inbound(
+            "tls-in",
+            &certificate.certificate_pem,
+            &certificate.private_key_pem,
+        ))
+        .inbound(cfg::trojan_inbound("trojan-in", TROJAN_PASSWORD))
+        .outbound(cfg::direct("direct"))
+        .start()
+        .await?;
+
+    let client = Node::new("client")
+        .socks_inbound()?
+        .outbound(cfg::chain("chain-out", &["tls-out", "trojan-out"]))
+        .outbound(cfg::builtin_plugin(
+            "tls-out",
+            "tls-go",
+            None,
+            &serde_json::json!({ "server_name": crate::tls::SERVER_NAME, "insecure": true })
+                .to_string(),
+        ))
+        .outbound(cfg::builtin_plugin(
+            "trojan-out",
+            "trojan-go",
+            Some(net::loopback(server_port)),
+            TROJAN_PASSWORD,
+        ))
+        .start()
+        .await?;
+
+    echo_tcp(client.socks_addr()?, &tcp_origin).await?;
+
+    let session = Socks5::new(client.socks_addr()?).udp_associate().await?;
+    session
+        .send_to(b"bundle datagram", udp_origin.addr())
+        .await?;
+    let mut buf = [0u8; 64];
+    let (n, _) = tokio::time::timeout(Duration::from_secs(5), session.recv_from(&mut buf))
+        .await
+        .map_err(|_| anyhow!("no datagram came back through the bundle"))??;
+    ensure!(
+        &buf[..n] == b"bundle datagram",
+        "udp echo mismatch: {:?}",
+        &buf[..n]
+    );
+
+    for used in ["builtin:tls-go", "builtin:trojan-go"] {
+        ensure!(
+            !crate::logs::lines_containing(used)?.is_empty(),
+            "nothing in the log says [{}] was loaded",
+            used
+        );
+    }
+    for unused in ["builtin:anytls", "builtin:shadowtls"] {
+        let lines = crate::logs::lines_containing(unused)?;
+        ensure!(
+            lines.is_empty(),
+            "[{}] was loaded though nothing names it: {:?}",
+            unused,
+            lines
+        );
+    }
+
+    client.shutdown().await?;
+    server.shutdown().await
 }
 
 /// Registers `fixture`'s descriptor function as the builtin `name`, the way an

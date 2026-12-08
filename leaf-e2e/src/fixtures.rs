@@ -64,6 +64,9 @@ pub enum Fixture {
     /// -- and the runtime that boundary belongs to are what no Rust plugin can
     /// stand in for.
     ConformanceGo,
+    /// leaf-plugins/go-bundle built as one library: every in-tree Go plugin
+    /// behind one Go runtime, handed out through `leafabi_bundle_entry`.
+    GoBundle,
     /// The CLI, for black-box scenarios that drive a real leaf process.
     LeafCli,
 }
@@ -80,6 +83,8 @@ enum Kind {
     GoCShared {
         dir: &'static str,
         stem: &'static str,
+        /// Build tags, comma-separated, or empty.
+        tags: &'static str,
     },
     /// A single C source file compiled to a shared library by the system
     /// compiler.
@@ -145,6 +150,7 @@ impl Fixture {
         Fixture::UpstreamShadowTls,
         Fixture::Conformance,
         Fixture::ConformanceGo,
+        Fixture::GoBundle,
         Fixture::LeafCli,
     ];
 
@@ -166,6 +172,7 @@ impl Fixture {
             Fixture::UpstreamShadowTls => "upstream-shadow-tls",
             Fixture::Conformance => "conformance-cabi",
             Fixture::ConformanceGo => "conformance-cabi-go",
+            Fixture::GoBundle => "go-bundle",
             Fixture::LeafCli => "leaf-cli",
         }
     }
@@ -223,10 +230,12 @@ impl Fixture {
             Fixture::TlsCabiGo => Kind::GoCShared {
                 dir: "leaf-plugins/tls-cabi-go",
                 stem: "tls_cabi_go",
+                tags: "",
             },
             Fixture::TrojanCabiGo => Kind::GoCShared {
                 dir: "leaf-plugins/trojan-cabi-go",
                 stem: "trojan_cabi_go",
+                tags: "",
             },
             Fixture::Socks5CabiC => Kind::CcShared {
                 dir: "leaf-plugins/socks5-cabi-c",
@@ -241,10 +250,12 @@ impl Fixture {
             Fixture::AnytlsCabiGo => Kind::GoCShared {
                 dir: "leaf-plugins/anytls-cabi-go",
                 stem: "anytls_cabi_go",
+                tags: "",
             },
             Fixture::ShadowtlsCabiGo => Kind::GoCShared {
                 dir: "leaf-plugins/shadowtls-cabi-go",
                 stem: "shadowtls_cabi_go",
+                tags: "",
             },
             Fixture::UpstreamAnytlsGo => Kind::Upstream {
                 repo: "https://github.com/anytls/anytls-go",
@@ -292,6 +303,12 @@ impl Fixture {
             Fixture::ConformanceGo => Kind::GoCShared {
                 dir: "leaf-e2e/plugins/conformance-cabi-go",
                 stem: "conformance_cabi_go",
+                tags: "",
+            },
+            Fixture::GoBundle => Kind::GoCShared {
+                dir: "leaf-plugins/go-bundle",
+                stem: "go_bundle",
+                tags: "leafabi_bundle",
             },
             Fixture::LeafCli => Kind::CargoBin {
                 package: "leaf-cli",
@@ -398,7 +415,7 @@ impl Fixture {
                 }
                 return cargo_artifact(cmd, package, "bin", bin);
             }
-            Kind::GoCShared { dir, .. } => {
+            Kind::GoCShared { dir, tags, .. } => {
                 ensure_go()?;
                 let mut cmd = Command::new("go");
                 cmd.current_dir(root.join(dir))
@@ -415,6 +432,7 @@ impl Fixture {
                     .env("CGO_ENABLED", "1")
                     .arg("build")
                     .arg("-buildmode=c-shared")
+                    .arg(format!("-tags={}", tags))
                     .arg("-o")
                     .arg(&out)
                     .arg(".");

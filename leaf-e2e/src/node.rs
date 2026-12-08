@@ -649,4 +649,20 @@ pub mod cfg {
         }
         json!({ "protocol": "plugin", "tag": tag, "settings": settings })
     }
+
+    /// A plugin outbound on a builtin: a plugin registered under `name`
+    /// rather than loaded from a file.
+    pub fn builtin_plugin(
+        tag: &str,
+        name: &str,
+        endpoint: Option<SocketAddr>,
+        args: &str,
+    ) -> Value {
+        let mut settings = json!({ "builtin": name, "args": args });
+        if let Some(endpoint) = endpoint {
+            settings["host"] = json!(endpoint.ip().to_string());
+            settings["port"] = json!(endpoint.port());
+        }
+        json!({ "protocol": "plugin", "tag": tag, "settings": settings })
+    }
 }
