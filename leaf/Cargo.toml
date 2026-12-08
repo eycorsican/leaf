@@ -42,6 +42,15 @@ default-openssl = [
     "quinn-ring",
 ]
 
+# BoringSSL for TLS and AEAD; QUIC stays on rustls/ring as in default-openssl.
+default-boring = [
+    "all-configs",
+    "all-endpoints",
+    "boring-aead",
+    "boring-tls",
+    "quinn-ring",
+]
+
 rustls-tls-aws-lc = ["tokio-rustls/aws_lc_rs", "rustls/aws_lc_rs"]
 rustls-tls-ring = ["tokio-rustls/ring", "rustls/ring"]
 
@@ -99,6 +108,11 @@ rustls-tls = ["tokio-rustls", "webpki-roots", "rustls-pemfile", "rustls"]
 # Openssl-related, for platforms not supported by ring, such as mips
 openssl-aead = ["openssl"]
 openssl-tls = ["openssl", "tokio-openssl", "openssl-probe"]
+
+# BoringSSL-related (`boring`/`tokio-boring`). Not with the openssl features
+# (same unprefixed symbols) nor with `rustls-tls` (one TLS backend).
+boring-aead = ["boring"]
+boring-tls = ["boring", "boring-sys", "foreign-types", "tokio-boring", "openssl-probe", "webpki-root-certs"]
 
 # Config formats
 config-conf = ["regex"]
@@ -216,6 +230,17 @@ rustls-pemfile-old = { package = "rustls-pemfile", version = "1.0", optional = t
 # TLS/openssl
 openssl-probe = { version = "0.1", optional = true }
 tokio-openssl = { version = "0.6", optional = true }
+
+# TLS/AEAD boring
+boring = { version = "5", optional = true }
+tokio-boring = { version = "5", optional = true }
+# Only for what `boring` does not wrap (client ECH: rejecting an unusable
+# ECHConfigList; tests: making ECH keys). Both are already `boring`'s deps.
+boring-sys = { version = "5", optional = true }
+foreign-types = { version = "0.5", optional = true }
+# Built-in roots trusted next to the system CA bundle (the Mozilla list, as
+# `webpki-roots` for the rustls backend).
+webpki-root-certs = { version = "1", optional = true }
 
 # WebSocket
 tungstenite = { version = "0.24", default-features = false, optional = true }

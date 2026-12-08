@@ -27,6 +27,11 @@ default-openssl = [
     "leaf/default-openssl",
 ]
 
+# BoringSSL for TLS and AEAD.
+default-boring = [
+    "leaf/default-boring",
+]
+
 auto-reload = ["leaf/auto-reload"]
 
 [dependencies]

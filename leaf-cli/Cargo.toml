@@ -8,6 +8,15 @@ edition = "2021"
 name = "leaf"
 path = "src/main.rs"
 
+[features]
+# TLS/crypto backend: one of these (for another than the default, build with
+# `--no-default-features --features default-boring`, say).
+default = ["default-aws-lc"]
+default-aws-lc = ["leaf/default-aws-lc"]
+default-ring = ["leaf/default-ring"]
+default-openssl = ["leaf/default-openssl"]
+default-boring = ["leaf/default-boring"]
+
 [dependencies]
 tokio = { version = "1", features = ["rt"] }
 argh = "0.1"
@@ -16,7 +25,6 @@ argh = "0.1"
 path = "../leaf"
 default-features = false
 features = [
-  "default-aws-lc",
   "ctrlc",
   "auto-reload"
 ]
@@ -25,7 +33,6 @@ features = [
 path = "../leaf"
 default-features = false
 features = [
-  "default-aws-lc",
   "ctrlc",
   "auto-reload",
   "inbound-nf",
