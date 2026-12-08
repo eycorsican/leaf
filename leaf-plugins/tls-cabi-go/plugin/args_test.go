@@ -1,4 +1,4 @@
-package main
+package plugin
 
 import (
 	"crypto/ecdsa"

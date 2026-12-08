@@ -1,4 +1,4 @@
-// Command anytls-cabi-go is an AnyTLS client plugin for the leaf C ABI.
+// Package plugin is an AnyTLS client plugin for the leaf C ABI.
 //
 // It does not implement AnyTLS. The protocol -- authentication, the session
 // and stream framing, the padding scheme and its updates from the server -- is
@@ -31,7 +31,7 @@
 //	}
 //
 // password is required, and so is server_name unless insecure is set.
-package main
+package plugin
 
 import (
 	"context"
@@ -49,10 +49,10 @@ import (
 	leafabi "leaf-plugins/leaf-abi-go"
 )
 
-func main() {}
-
-func init() {
-	leafabi.Register(leafabi.Plugin{
+// Plugin is what this plugin registers: its c-shared build passes it to
+// leafabi.Register, and a bundle to leafabi.RegisterBundle.
+func Plugin() leafabi.Plugin {
+	return leafabi.Plugin{
 		Name:      "leaf-anytls-cabi-go-plugin",
 		Version:   "0.1.0",
 		LogTarget: "leaf.plugin.anytls",
@@ -60,7 +60,7 @@ func init() {
 			ConnectType: leafabi.ConnectProxyTCP,
 			New:         newEngine,
 		},
-	})
+	}
 }
 
 type pluginArgs struct {

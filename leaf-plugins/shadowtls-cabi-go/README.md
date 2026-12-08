@@ -23,12 +23,13 @@ both sing-box and mihomo use for it. The plugin is the adapter:
 
 | File | What it does |
 | --- | --- |
-| `main.go` | Parses `args`, keeps one library client per outbound, runs the handshake in `leafabi.ConnEngine` |
-| `tls.go` | The handshake with the site, and the session ID put into it |
+| `plugin/plugin.go` | Parses `args`, keeps one library client per outbound, runs the handshake in `leafabi.ConnEngine` |
+| `plugin/tls.go` | The handshake with the site, and the session ID put into it |
+| `main.go` | Registers the plugin for the c-shared build; a bundle (`../go-bundle`) links `plugin` in instead |
 
 ### A fix the adapter carries
 
-`tls.go` does not use uTLS's own hook for the session ID
+`plugin/tls.go` does not use uTLS's own hook for the session ID
 (`Config.SessionIDGenerator`). In every metacubex/utls release up to
 v1.9.0-alpha.1, that hook re-encodes the ClientHello with Go's encoder to
 compute the HMAC. With a browser fingerprint the result is that the
