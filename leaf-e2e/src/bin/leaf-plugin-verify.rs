@@ -53,7 +53,7 @@ enum Command {
 /// certificate from a CA made for this run.
 #[argh(subcommand, name = "serve")]
 struct Serve {
-    /// the files to serve, each at /<file name>
+    /// the files to serve, each at <prefix>/<file name>
     #[argh(positional)]
     files: Vec<PathBuf>,
     /// the port to listen on
@@ -66,6 +66,27 @@ struct Serve {
     /// stall (half, then nothing), missing (404)
     #[argh(option, default = "String::from(\"ok\")")]
     mode: String,
+    /// the address to listen on; 0.0.0.0 for an emulator or a phone
+    #[argh(option, default = "String::from(\"127.0.0.1\")")]
+    bind: String,
+    /// a host name or address to put on the certificate besides the loopback
+    /// ones, e.g. 10.0.2.2 for the Android emulator; repeatable
+    #[argh(option)]
+    name: Vec<String>,
+    /// a file served as it is whatever the mode, such as a conf an app
+    /// fetches; repeatable
+    #[argh(option)]
+    also: Vec<PathBuf>,
+    /// a path every file is served under, such as /<random>, so that a server
+    /// on a public address does not hand its files to whoever guesses a name
+    #[argh(option, default = "String::new()")]
+    prefix: String,
+    /// also serve each file behind two redirects: <prefix>/redirect/<name>, a
+    /// 302 to the file over https, which a download follows, and
+    /// <prefix>/redirect-to-http/<name>, a 302 to it over plain http, which a
+    /// download refuses
+    #[argh(switch)]
+    redirects: bool,
 }
 
 #[derive(FromArgs)]
@@ -180,21 +201,34 @@ async fn run_serve(args: Serve) -> Result<i32> {
     if args.files.is_empty() {
         bail!("name at least one file to serve");
     }
-    let server = PluginServer::start_on(args.port).await?;
+    let bind: std::net::IpAddr = args
+        .bind
+        .parse()
+        .with_context(|| format!("--bind [{}] is not an address", args.bind))?;
+    let prefix = args.prefix.trim_matches('/');
+    let prefix = if prefix.is_empty() {
+        String::new()
+    } else {
+        format!("/{}", prefix)
+    };
+    let server = PluginServer::start_bound(bind, args.port, &args.name).await?;
     server.verbose();
     std::fs::write(&args.ca_out, server.ca_pem())
         .with_context(|| format!("writing {}", args.ca_out.display()))?;
 
     println!(
-        "serving on https://127.0.0.1:{} (mode: {})",
-        args.port, args.mode
+        "serving on https://{}:{} (mode: {})",
+        bind, args.port, args.mode
     );
+    if !args.name.is_empty() {
+        println!("certificate also names: {}", args.name.join(", "));
+    }
     println!("CA certificate: {}", args.ca_out.display());
     println!();
     for path in &args.files {
         let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
         let name = file_name(path)?;
-        let route_path = format!("/{}", name);
+        let route_path = format!("{}/{}", prefix, name);
         println!("  {}", server.url(&route_path));
         println!("    sha256={}, size={}", sha256_of(&bytes), bytes.len());
         let route = match args.mode.as_str() {
@@ -221,6 +255,27 @@ async fn run_serve(args: Serve) -> Result<i32> {
             ),
         };
         server.route(&route_path, route);
+        if args.redirects {
+            let https = format!("{}/redirect/{}", prefix, name);
+            println!("  {} (302 to the above)", server.url(&https));
+            server.route(&https, Route::redirect(route_path.clone()));
+            // To the first name on the certificate, which is how clients reach
+            // this server; nothing listens for plain http, and nothing should
+            // get as far as trying.
+            let host = args.name.first().map_or(args.bind.as_str(), String::as_str);
+            let http = format!("{}/redirect-to-http/{}", prefix, name);
+            println!("  {} (302 to plain http)", server.url(&http));
+            server.route(
+                &http,
+                Route::redirect(format!("http://{}:{}{}", host, args.port, route_path)),
+            );
+        }
+    }
+    for path in &args.also {
+        let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        let route_path = format!("{}/{}", prefix, file_name(path)?);
+        println!("  {} (as it is)", server.url(&route_path));
+        server.route(&route_path, Route::ok(bytes));
     }
     println!();
     println!("requests (Ctrl-C to stop):");

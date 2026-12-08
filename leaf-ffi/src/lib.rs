@@ -236,7 +236,11 @@ pub unsafe extern "C" fn leaf_prefetch_plugins(
     config: *const c_char,
     timeout_sec: u32,
     context: *mut std::ffi::c_void,
-    callback: Option<LeafFetchCallback>,
+    // Spelled out rather than Option<LeafFetchCallback>, which cbindgen
+    // cannot see through and would declare as an opaque struct.
+    callback: Option<
+        extern "C" fn(event: *const LeafFetchEvent, context: *mut std::ffi::c_void) -> bool,
+    >,
 ) -> i32 {
     register_compiled_in_plugins();
     #[cfg(not(feature = "plugin-fetch"))]
