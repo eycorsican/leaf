@@ -249,6 +249,7 @@ cargo build -p leaf-ffi --release --target aarch64-apple-ios \
 | Feature | `builtin=` |
 |---|---|
 | `plugin-socks5-c` | `socks5-c` |
+| `plugin-go-bundle` | `anytls`, `shadowtls`, `tls-go`, `trojan-go` |
 
 A plugin the app links itself is registered with
 `leaf_register_plugin(name, get_descriptor)` before `leaf_run_*`. How it gets
@@ -264,9 +265,28 @@ linked depends on the language:
   `leaf_plugin_abi.h` renames the descriptor function to
   `leaf_plugin_<name>_get_descriptor`, unexported. The source does not change;
   everything else in it should already be `static`.
-- **Zig and Go** plugins cannot be linked in yet. A Go one in particular brings
-  a runtime of its own, and one binary can hold only one, so Go plugins would
-  have to be built together as a single archive.
+- **Go** plugins are linked in together, as one bundle: each brings the Go
+  runtime, and one binary can hold only one. `leaf-plugins/go-bundle` is the
+  bundle of the in-tree ones; `scripts/build-go-bundle.sh ios` (or `android`)
+  builds it, and `GO_BUNDLE_TAGS=no_trojan,...` leaves plugins out. Each plugin
+  in it is registered under its own name, so a config's `builtin=` picks the
+  one an outbound uses and the rest cost only their code. Go has no static
+  library for Android, so there the bundle is `libleafgo.so`, shipped in the
+  app's native libraries beside `libleaf.so`, which loads it:
+
+  ```sh
+  scripts/build-go-bundle.sh ios
+  LEAF_GO_BUNDLE_DIR=$PWD/target/go-bundle/ios/iphoneos \
+      cargo build -p leaf-ffi --release --target aarch64-apple-ios \
+      --features plugin-go-bundle
+  ```
+
+  An app that links the bundle itself registers its plugins as
+  `leaf-plugins/go-bundle/include/leafgo_bundle.h` shows. One app can hold one
+  Go runtime, so Go code of its own goes into the same bundle, and the
+  bundle's plugins are written as `leaf-plugins/leaf-abi-go/README.md`
+  describes.
+- **Zig** plugins cannot be linked in yet.
 
 [`docs/plugin-verification.md`](docs/plugin-verification.md) walks through
 both -- downloads with their progress and failure modes, and builtins with

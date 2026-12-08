@@ -49,6 +49,20 @@ extern "C" {
     fn leaf_plugin_socks5_c_get_descriptor() -> *const leaf::app::outbound::plugin::PluginDescriptor;
 }
 
+#[cfg(feature = "plugin-go-bundle")]
+extern "C" {
+    // The Go plugin bundle, linked by build.rs; see
+    // leaf-plugins/go-bundle/include/leafgo_bundle.h. Neither enters Go: they
+    // wait for the Go runtime to have registered the plugins and read what it
+    // wrote.
+    fn leafabi_bundle_count() -> usize;
+    fn leafabi_bundle_entry(
+        index: usize,
+        name: *mut *const c_char,
+        get_descriptor: *mut Option<leaf::app::outbound::plugin::PluginDescriptorFn>,
+    ) -> std::os::raw::c_int;
+}
+
 /// Registers the plugins this library was built with -- the `plugin-*`
 /// features -- as builtins, once. Every entry point that reads a config calls
 /// it, so an app never has to.
@@ -71,6 +85,21 @@ fn register_compiled_in_plugins() {
                 };
             #[cfg(feature = "plugin-socks5-c")]
             register("socks5-c", leaf_plugin_socks5_c_get_descriptor);
+            #[cfg(feature = "plugin-go-bundle")]
+            for index in 0..unsafe { leafabi_bundle_count() } {
+                let mut name = std::ptr::null();
+                let mut get_descriptor = None;
+                if unsafe { leafabi_bundle_entry(index, &mut name, &mut get_descriptor) } != 0
+                    || name.is_null()
+                {
+                    continue;
+                }
+                if let Some(get_descriptor) = get_descriptor {
+                    // Safety: the bundle's names live as long as the process.
+                    let name = unsafe { CStr::from_ptr(name) }.to_string_lossy();
+                    register(&name, get_descriptor);
+                }
+            }
         });
     }
 }
@@ -1038,5 +1067,38 @@ mod builtin_tests {
     #[test]
     fn socks5_c_is_built_in() {
         loads("socks5-c", endpoint(), true, false);
+    }
+
+    /// Every plugin of the Go bundle is registered under its own name, and
+    /// each makes the engines it declares through its own descriptor, with
+    /// one Go runtime under all of them.
+    #[cfg(feature = "plugin-go-bundle")]
+    #[test]
+    fn go_bundle_is_built_in() {
+        let chained = PluginOutboundConfig::default;
+        loads("anytls", endpoint(), true, false);
+        loads("shadowtls", chained(), true, false);
+        loads("tls-go", chained(), true, false);
+        loads("trojan-go", endpoint(), true, true);
+        assert_eq!(unsafe { leafabi_bundle_count() }, 4);
+    }
+
+    /// An index past the last plugin, and a missing out pointer, are refused
+    /// rather than read past.
+    #[cfg(feature = "plugin-go-bundle")]
+    #[test]
+    fn go_bundle_entry_refuses_what_it_cannot_answer() {
+        let mut name = std::ptr::null();
+        let mut get_descriptor = None;
+        let count = unsafe { leafabi_bundle_count() };
+        assert_eq!(
+            unsafe { leafabi_bundle_entry(count, &mut name, &mut get_descriptor) },
+            -1
+        );
+        assert_eq!(
+            unsafe { leafabi_bundle_entry(0, std::ptr::null_mut(), &mut get_descriptor) },
+            -1
+        );
+        assert!(get_descriptor.is_none());
     }
 }
