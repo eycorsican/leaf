@@ -145,9 +145,10 @@ func (i *instance) fail(err error) C.leaf_engine_status_t {
 // createError holds the reason a create_instance call returned nil.
 //
 // There is no instance to ask at that point, so the host calls get_last_error
-// with a null instance and this is what answers. One slot per engine kind: the
-// host asks immediately after the failure, and two concurrent creates failing
-// at once can only cost the more precise of two true messages.
+// with a null instance and this is what answers. One per plugin and engine
+// kind (see slotState): the host asks immediately after the failure, and two
+// concurrent creates failing at once can only cost the more precise of two
+// true messages.
 type createError struct {
 	mu     sync.Mutex
 	status Status
@@ -168,10 +169,13 @@ func (c *createError) get() (Status, string) {
 	return c.status, c.text
 }
 
-var (
-	streamCreateError   createError
-	datagramCreateError createError
-)
+// noSlotError answers for a slot no plugin was registered in, which no
+// descriptor the host accepted can reach.
+var noSlotError = func() *createError {
+	c := &createError{}
+	c.set(StatusUnsupported, "no plugin is registered in this slot")
+	return c
+}()
 
 // allocInstance boxes a cgo handle in a word of C memory. A cgo.Handle is an
 // integer, not a pointer, so it cannot be handed to the host as one directly.
@@ -217,7 +221,9 @@ func hostBytes(ptr *C.uint8_t, n C.size_t) []byte {
 	return unsafe.Slice((*byte)(unsafe.Pointer(ptr)), int(n))
 }
 
-func createArgsFrom(args *C.EngineCreateArgs) (CreateArgs, error) {
+// createArgsFrom copies the create arguments, with host as the instance's Host:
+// the one built from the same arguments' callbacks.
+func createArgsFrom(args *C.EngineCreateArgs, host Host) (CreateArgs, error) {
 	if args == nil {
 		return CreateArgs{}, Errorf(StatusInvalidArgument, "missing create args")
 	}
@@ -229,7 +235,7 @@ func createArgsFrom(args *C.EngineCreateArgs) (CreateArgs, error) {
 		)
 	}
 	out := CreateArgs{
-		Host:         hostFromCallbacks(args.host_callbacks),
+		Host:         host,
 		HostABIMajor: uint32(args.host_abi_major),
 		HostABIMinor: uint32(args.host_abi_minor),
 	}

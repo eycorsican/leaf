@@ -47,6 +47,8 @@ package leafabi
 
 /*
 #cgo CFLAGS: -I${SRCDIR}/../../leaf-plugin-abi/include
+#cgo leafabi_bundle CFLAGS: -DLEAFABI_BUNDLE
+#include <stdlib.h>
 #include "abi.h"
 */
 import "C"
@@ -54,6 +56,7 @@ import "C"
 import (
 	"fmt"
 	"sync"
+	"unsafe"
 )
 
 // Status is a code the ABI defines for every entry that reports one.
@@ -250,10 +253,43 @@ type Plugin struct {
 	Datagram *DatagramEngineSpec
 }
 
+// MaxBundlePlugins is how many plugins one bundle can carry.
+const MaxBundlePlugins = int(C.LEAFABI_MAX_PLUGINS)
+
+// BundleEntry is one plugin of a bundle, and the name an application registers
+// it under -- the name a configuration's `builtin=` refers to.
+type BundleEntry struct {
+	Builtin string
+	Plugin  Plugin
+}
+
+// slotState is what one registered plugin keeps beside its registration: the
+// reason its last create failed, for each engine kind, and the target its
+// messages are filed under.
+type slotState struct {
+	plugin         Plugin
+	logTarget      *C.char
+	streamCreate   createError
+	datagramCreate createError
+}
+
 var (
 	registerOnce sync.Once
-	registered   Plugin
+	// slots is written once, from init, before the descriptors are sealed,
+	// and only read after: no engine entry can run before the host has a
+	// descriptor to find it through.
+	slots []*slotState
 )
+
+// slotAt resolves the slot a per-plugin entry was called for. A slot past the
+// last plugin is unreachable through a descriptor the host accepted, but the
+// entry must not index out of range on the strength of that.
+func slotAt(slot C.int) *slotState {
+	if slot < 0 || int(slot) >= len(slots) {
+		return nil
+	}
+	return slots[slot]
+}
 
 // Register declares what this plugin exports. Call it from init in the
 // plugin's main package: with -buildmode=c-shared every package init runs
@@ -265,22 +301,72 @@ var (
 // It panics on a registration the ABI cannot express -- an empty name, no
 // engine at all, an engine with no constructor -- because that is a mistake in
 // the plugin rather than a condition the host could report usefully. Calling it
-// twice panics for the same reason.
+// twice, or together with RegisterBundle, panics for the same reason.
 func Register(p Plugin) {
 	validateRegistration(p)
+	register([]Plugin{p}, nil)
+}
+
+// RegisterBundle declares every plugin of a bundle: a c-archive, built with
+// the leafabi_bundle tag, that links several Go plugins into an application
+// that cannot load code from a file. One binary can hold only one Go runtime,
+// so the plugins it ships share this one.
+//
+// Call it once, from init in the bundle's main package, with every plugin;
+// the application then registers each through leafabi_bundle_entry, under its
+// Builtin name. It panics on what Register panics on, and on an empty bundle,
+// more than MaxBundlePlugins, or a Builtin name that is empty, repeated, or
+// not made of letters, digits, '-', '_' and '.'.
+func RegisterBundle(entries ...BundleEntry) {
+	if len(entries) == 0 {
+		panic("leafabi: a bundle must carry at least one plugin")
+	}
+	if len(entries) > MaxBundlePlugins {
+		panic(fmt.Sprintf("leafabi: a bundle carries at most %d plugins, not %d", MaxBundlePlugins, len(entries)))
+	}
+	plugins := make([]Plugin, len(entries))
+	names := make([]string, len(entries))
+	seen := make(map[string]bool, len(entries))
+	for i, entry := range entries {
+		validateBuiltinName(entry.Builtin)
+		if seen[entry.Builtin] {
+			panic(fmt.Sprintf("leafabi: two plugins in the bundle are named %q", entry.Builtin))
+		}
+		seen[entry.Builtin] = true
+		validateRegistration(entry.Plugin)
+		plugins[i] = entry.Plugin
+		names[i] = entry.Builtin
+	}
+	register(plugins, names)
+}
+
+func register(plugins []Plugin, builtinNames []string) {
 	claimed := false
 	registerOnce.Do(func() {
-		registered = p
 		claimed = true
 	})
 	if !claimed {
-		panic("leafabi: Register called more than once")
+		panic("leafabi: Register or RegisterBundle called more than once")
 	}
-	publish(p)
+	for i, p := range plugins {
+		slots = append(slots, &slotState{plugin: p})
+		publish(i, p)
+	}
+	var names **C.char
+	if builtinNames != nil {
+		// Outlives the library, like the descriptor's strings: the
+		// application reads it whenever it registers the bundle.
+		array := (*[C.LEAFABI_MAX_PLUGINS]*C.char)(C.malloc(C.size_t(C.LEAFABI_MAX_PLUGINS) * C.size_t(unsafe.Sizeof((*C.char)(nil)))))
+		for i, name := range builtinNames {
+			array[i] = staticCString(name)
+		}
+		names = &array[0]
+	}
+	C.leafabi_descriptor_seal(C.size_t(len(plugins)), names)
 }
 
-// publish hands the registration to the C descriptor.
-func publish(p Plugin) {
+// publish hands one registration to the C descriptor of its slot.
+func publish(slot int, p Plugin) {
 	target := p.LogTarget
 	if target == "" {
 		target = p.Name
@@ -288,7 +374,7 @@ func publish(p Plugin) {
 	// These three outlive the library on purpose: the ABI requires the
 	// descriptor's strings to stay valid until it is unloaded, so they are
 	// allocated once and never freed.
-	logTarget = staticCString(target)
+	slots[slot].logTarget = staticCString(target)
 	var connect ConnectType
 	var transport TransportType
 	if p.Stream != nil {
@@ -298,6 +384,7 @@ func publish(p Plugin) {
 		transport = p.Datagram.TransportType
 	}
 	C.leafabi_descriptor_configure(
+		C.int(slot),
 		staticCString(p.Name),
 		staticCString(p.Version),
 		cbool(p.Stream != nil),
@@ -305,6 +392,22 @@ func publish(p Plugin) {
 		cbool(p.Datagram != nil),
 		C.leaf_datagram_transport_type_t(transport),
 	)
+}
+
+// validateBuiltinName holds a bundle's names to what leaf accepts as a builtin
+// name, so a bad one fails the bundle's own tests rather than the application
+// at startup.
+func validateBuiltinName(name string) {
+	if name == "" {
+		panic("leafabi: BundleEntry.Builtin must not be empty")
+	}
+	for _, c := range name {
+		ok := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+			c == '-' || c == '_' || c == '.'
+		if !ok {
+			panic(fmt.Sprintf("leafabi: builtin name %q must be letters, digits, '-', '_' or '.'", name))
+		}
+	}
 }
 
 func validateRegistration(p Plugin) {
