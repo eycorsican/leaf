@@ -177,11 +177,10 @@ executable code comes from. `args` is passed to the plugin as it is written;
 either base64 alphabet, padded or not. The JSON config takes the same `url`,
 `size` and `name` in a plugin outbound's settings.
 
-With the `plugin-fetch` feature, a plugin given by `url` is downloaded before
-any outbound is built, into a cache keyed by its digest:
-`<cache>/<sha256>/<file>`. The digest is the version -- the same one is never
-fetched twice, and a start whose cache already holds everything needs no
-network. What makes that safe:
+With the `plugin-fetch` feature, a plugin given by `url` is downloaded into a
+cache keyed by its digest: `<cache>/<sha256>/<file>`. The digest is the
+version -- the same one is never fetched twice, and a start whose cache already
+holds everything needs no network. What makes that safe:
 
 - `https` only, redirects included, and only with `sha256`. The config vouches
   for the file, so it has to say which file.
@@ -195,16 +194,34 @@ network. What makes that safe:
   30 by default). A service running as SYSTEM wants a directory only
   administrators can write to, such as one under `%ProgramData%` set up by the
   installer.
-- A reload uses the cache and never the network. A reload that needs a plugin
-  the cache does not have is refused, and asks for a restart.
 
-The download happens on the way into a start, before any listener or TUN route
-exists, so it goes over the network directly rather than through the proxy
-being started. To keep that start instant, an app can fetch ahead of time with
-`leaf_prefetch_plugins` (in `leaf-ffi`, built with `--features plugin-fetch`)
-as soon as it has the config, and show progress while it does. Its callback
-runs on the calling thread, never concurrently and never after the call
-returns, and gets:
+A plugin never holds up a start. The outbounds whose plugin is cached, or
+builtin, load as the start builds them; leaf then listens at once, and
+downloads the rest in the background, over its own outbound sockets --
+protected on Android and bound to the outbound interface, so that the download
+leaves the device rather than coming back in through a TUN inbound. A download
+that fails is tried again, after 5 seconds and then twice as long each time, up
+to 5 minutes. Until its plugin is loaded, an outbound fails every request at
+once, without dialing anything, so that a failover group that lists it moves on
+to its next member; from the moment it is loaded the same outbound carries
+traffic, with no reload. A plugin outbound that cannot load at all -- a library
+that will not open, a builtin the client lacks with nothing to fall back on, no
+cache directory -- stays unavailable the same way, until a reload or restart.
+A reload does what a start does. `leaf_get_plugin_outbounds` reports where each
+plugin outbound stands: `READY`, `LOADING` (with why the last attempt failed,
+while it retries) or `FAILED` (with why).
+
+`PLUGIN_STRICT=1` restores the old behaviour, for a deployment that would rather
+not start than start without a plugin: the start downloads first, before any
+listener or TUN route exists, and fails if any plugin outbound cannot be
+loaded; a reload uses the cache only, and refuses a config that needs a plugin
+the cache does not have.
+
+An app that wants every plugin in place before it starts can fetch ahead of
+time with `leaf_prefetch_plugins` (in `leaf-ffi`, built with
+`--features plugin-fetch`) as soon as it has the config, and show progress
+while it does. Its callback runs on the calling thread, never concurrently and
+never after the call returns, and gets:
 
 - one `QUEUED` or `CACHED` event per plugin, all of them before any download
   starts, so the whole list -- and, with `size` in the config, the total -- is
@@ -234,7 +251,8 @@ socks = builtin=socks5-c, url=https://cdn.example.com/plugins/1.2.0/socks5_cabi_
 
 A registered builtin wins: `path` and `url` are then not looked at, nothing is
 downloaded, and no cache directory is needed. A client without it falls back to
-`path`, then `url`; one with neither fails to start and lists the builtins it
+`path`, then `url`; with neither, its outbound is unavailable (the start
+fails, under `PLUGIN_STRICT`), and the error lists the builtins the client
 does have. A builtin's descriptor is validated exactly as a loaded library's
 is.
 

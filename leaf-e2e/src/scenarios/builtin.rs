@@ -439,16 +439,22 @@ async fn falls_back_to_url_when_not_built_in() -> Result<()> {
         !host::is_builtin_plugin("shadowsocks-rs"),
         "this case is about a client without the builtin"
     );
-    // The start downloads the fixture before it listens, and hashes it twice
-    // -- as it arrives, and again as the host loads it. A debug build of it on
-    // Linux is over 150 MB, which on CI takes well past the usual wait.
-    let client = Node::start_conf_within(
+    // The start listens at once and downloads the fixture in the background,
+    // hashing it twice -- as it arrives, and again as the host loads it. A
+    // debug build of it on Linux is over 150 MB, which on CI takes well past
+    // the usual wait.
+    let client = Node::start_conf(
         "client",
         &client_conf(socks_port, &line, server_addr),
         socks_port,
-        Duration::from_secs(60),
     )
     .await?;
+    client
+        .wait_for_plugin_ready(
+            "SS",
+            Duration::from_secs(60).mul_f64(crate::runner::timeout_scale()),
+        )
+        .await?;
 
     echo_tcp(client.socks_addr()?, &origin).await?;
     ensure!(

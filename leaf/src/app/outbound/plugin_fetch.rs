@@ -410,14 +410,33 @@ pub fn resolve_from_cache(config: &mut internal::Config, cache_dir: &Path) -> an
                 job.path.display()
             );
         }
-        for index in outbounds {
-            let outbound = &mut config.outbounds[index];
-            let mut settings = plugin_settings(outbound)?;
-            settings.path = job.path.display().to_string();
-            outbound.settings = settings
-                .write_to_bytes()
-                .map_err(|e| anyhow!("re-encoding [{}] outbound settings: {}", outbound.tag, e))?;
+        point_at(config, &outbounds, &job.path)?;
+    }
+    Ok(())
+}
+
+/// Fills in `path` for the plugin outbounds whose file the cache holds, and
+/// holds intact, and leaves the rest named by url alone: those are the ones
+/// the outbounds download in the background.
+pub fn resolve_cached(config: &mut internal::Config, cache_dir: &Path) -> anyhow::Result<()> {
+    for (job, outbounds) in plan(config, cache_dir)? {
+        if is_cached(&job) {
+            point_at(config, &outbounds, &job.path)?;
+        } else {
+            info!(plugin = %job.name, "plugin is not in the cache; it will load once downloaded");
         }
+    }
+    Ok(())
+}
+
+fn point_at(config: &mut internal::Config, outbounds: &[usize], path: &Path) -> anyhow::Result<()> {
+    for &index in outbounds {
+        let outbound = &mut config.outbounds[index];
+        let mut settings = plugin_settings(outbound)?;
+        settings.path = path.display().to_string();
+        outbound.settings = settings
+            .write_to_bytes()
+            .map_err(|e| anyhow!("re-encoding [{}] outbound settings: {}", outbound.tag, e))?;
     }
     Ok(())
 }
@@ -450,24 +469,44 @@ pub fn prefetch(
     rt.block_on(run(jobs, options, on_event))
 }
 
-/// What a start does before it builds any outbound: fetch what is missing,
-/// then point the outbounds at the cache. A config that names nothing by url
-/// needs no cache directory and costs nothing here.
+/// What a start does before it builds any outbound: point the outbounds whose
+/// plugin the cache holds at it. The others are downloaded in the background
+/// once leaf runs, and fail their requests until then. A config that names
+/// nothing by url needs no cache directory and costs nothing here.
+///
+/// With [`super::plugin::ENV_STRICT`] set it is what a start used to do:
+/// fetch what is missing first, and fail if any of it cannot be had.
 pub fn prepare_for_start(config: &mut internal::Config) -> Result<(), crate::Error> {
     if !has_url_plugins(config).map_err(crate::Error::Config)? {
         return Ok(());
     }
-    let options = default_options().map_err(crate::Error::Config)?;
-    prefetch(config, &options, &mut log_event)?;
-    resolve_from_cache(config, &options.cache_dir).map_err(crate::Error::Config)
+    if super::plugin::strict() {
+        let options = default_options().map_err(crate::Error::Config)?;
+        prefetch(config, &options, &mut log_event)?;
+        return resolve_from_cache(config, &options.cache_dir).map_err(crate::Error::Config);
+    }
+    prepare_in_background(config)
 }
 
-/// What a reload does instead: the cache only, and never the network. Plugins
-/// are not swapped under a running instance, so a reload that needs a plugin
-/// the cache does not have is refused rather than half-applied.
+fn prepare_in_background(config: &mut internal::Config) -> Result<(), crate::Error> {
+    match default_options() {
+        Ok(options) => resolve_cached(config, &options.cache_dir).map_err(crate::Error::Config),
+        // Not the start's problem: the outbounds that need a download say why
+        // they cannot have one, and everything else runs.
+        Err(_) => Ok(()),
+    }
+}
+
+/// What a reload does: the same as a start. With
+/// [`super::plugin::ENV_STRICT`] set, the cache only and never the network: a
+/// reload that needs a plugin the cache does not have is refused rather than
+/// half-applied.
 pub fn prepare_for_reload(config: &mut internal::Config) -> Result<(), crate::Error> {
     if !has_url_plugins(config).map_err(crate::Error::Config)? {
         return Ok(());
+    }
+    if !super::plugin::strict() {
+        return prepare_in_background(config);
     }
     let options = default_options().map_err(crate::Error::Config)?;
     resolve_from_cache(config, &options.cache_dir).map_err(|e| {
@@ -646,7 +685,7 @@ async fn run(
             let Ok(_permit) = permits.acquire_owned().await else {
                 return;
             };
-            let message = match download(index, &job, &tls, &tx).await {
+            let message = match download(index, &job, &tls, &tx, &Dial::System, None).await {
                 Ok(downloaded) => Report::Done { index, downloaded },
                 Err(err) => Report::Failed {
                     index,
@@ -966,13 +1005,24 @@ impl Drop for PartialFile {
 }
 
 /// Fetches one file into the cache, returning how many bytes it was.
+///
+/// `stall`, when given, bounds how long the server may take to answer and
+/// how long it may then go without sending anything: a background download
+/// has no deadline for the whole file, only for making progress.
 async fn download(
     index: usize,
     job: &Job,
     tls: &Arc<ClientConfig>,
     tx: &mpsc::UnboundedSender<Report>,
+    dial: &Dial,
+    stall: Option<Duration>,
 ) -> anyhow::Result<u64> {
-    let response = get_following_redirects(&job.url, tls).await?;
+    let response = match stall {
+        Some(stall) => tokio::time::timeout(stall, get_following_redirects(&job.url, tls, dial))
+            .await
+            .map_err(|_| anyhow!("no answer from [{}] within {:?}", job.url, stall))??,
+        None => get_following_redirects(&job.url, tls, dial).await?,
+    };
 
     let content_length = response
         .headers()
@@ -1018,7 +1068,16 @@ async fn download(
     let mut hasher = Sha256::new();
     let mut downloaded: u64 = 0;
     let mut body = response.into_body();
-    while let Some(frame) = body.frame().await {
+    loop {
+        let frame = match stall {
+            Some(stall) => tokio::time::timeout(stall, body.frame())
+                .await
+                .map_err(|_| anyhow!("the download stalled for {:?}", stall))?,
+            None => body.frame().await,
+        };
+        let Some(frame) = frame else {
+            break;
+        };
         let frame = frame.context("reading the response")?;
         let Ok(data) = frame.into_data() else {
             continue;
@@ -1063,10 +1122,11 @@ async fn download(
 async fn get_following_redirects(
     url: &url::Url,
     tls: &Arc<ClientConfig>,
+    dial: &Dial,
 ) -> anyhow::Result<hyper::Response<hyper::body::Incoming>> {
     let mut url = url.clone();
     for _ in 0..=MAX_REDIRECTS {
-        let response = get(&url, tls).await?;
+        let response = get(&url, tls, dial).await?;
         let status = response.status();
         if status.is_redirection() {
             let location = response
@@ -1102,31 +1162,48 @@ async fn get_following_redirects(
     bail!("more than {} redirects from [{}]", MAX_REDIRECTS, url)
 }
 
+/// How a download reaches its server.
+#[derive(Clone)]
+enum Dial {
+    /// The system's resolver and an ordinary socket. For a download before
+    /// leaf runs, when nothing of leaf's is in the way.
+    System,
+    /// leaf's own resolver and outbound sockets -- protected on Android, and
+    /// bound to the outbound interface -- for a download while leaf runs, so
+    /// that it leaves the device rather than coming back in through a TUN
+    /// inbound.
+    Leaf(crate::app::SyncDnsClient),
+}
+
 /// One GET, on a connection of its own. Plugins are few and fetched rarely, so
 /// there is nothing a connection pool would save.
 async fn get(
     url: &url::Url,
     tls: &Arc<ClientConfig>,
+    dial: &Dial,
 ) -> anyhow::Result<hyper::Response<hyper::body::Incoming>> {
     let port = url.port_or_known_default().unwrap_or(443);
-    let (server_name, tcp) = match url.host() {
+    let (server_name, host) = match url.host() {
         Some(url::Host::Domain(domain)) => (
             ServerName::try_from(domain.to_string())
                 .map_err(|e| anyhow!("[{}] is not a valid server name: {}", domain, e))?,
-            tokio::net::TcpStream::connect((domain, port)).await,
+            domain.to_string(),
         ),
-        Some(url::Host::Ipv4(ip)) => (
-            ServerName::IpAddress(IpAddr::V4(ip).into()),
-            tokio::net::TcpStream::connect((ip, port)).await,
-        ),
-        Some(url::Host::Ipv6(ip)) => (
-            ServerName::IpAddress(IpAddr::V6(ip).into()),
-            tokio::net::TcpStream::connect((ip, port)).await,
-        ),
+        Some(url::Host::Ipv4(ip)) => (ServerName::IpAddress(IpAddr::V4(ip).into()), ip.to_string()),
+        Some(url::Host::Ipv6(ip)) => (ServerName::IpAddress(IpAddr::V6(ip).into()), ip.to_string()),
         None => bail!("[{}] names no host", url),
     };
     let authority = &url[url::Position::BeforeHost..url::Position::AfterPort];
-    let tcp = tcp.with_context(|| format!("connecting to {}", authority))?;
+    let tcp: crate::proxy::AnyStream = match dial {
+        Dial::System => Box::new(
+            tokio::net::TcpStream::connect((host.as_str(), port))
+                .await
+                .with_context(|| format!("connecting to {}", authority))?,
+        ),
+        Dial::Leaf(dns_client) => crate::proxy::new_tcp_stream(dns_client.clone(), &host, &port)
+            .await
+            .with_context(|| format!("connecting to {}", authority))?,
+    };
     let stream = tokio_rustls::TlsConnector::from(tls.clone())
         .connect(server_name, tcp)
         .await
@@ -1146,6 +1223,172 @@ async fn get(
         .send_request(request)
         .await
         .with_context(|| format!("requesting [{}]", url))
+}
+
+/// How long a background download waits before trying again after a failure,
+/// doubling each time, up to [`RETRY_LAST`].
+const RETRY_FIRST: Duration = Duration::from_secs(5);
+const RETRY_LAST: Duration = Duration::from_secs(300);
+
+/// How long a background download may go without an answer, or without data,
+/// before it is given up and tried again.
+const STALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Downloads the plugins that `pending` waits for, then loads each into its
+/// outbound, on the current runtime. A download that fails is tried again,
+/// later and later, until it succeeds or the returned handle is aborted --
+/// which a reload and a shutdown do.
+pub(crate) fn spawn_background(
+    pending: Vec<super::plugin::PendingPlugin>,
+    dns_client: crate::app::SyncDnsClient,
+) -> futures::future::AbortHandle {
+    let (task, handle) = futures::future::abortable(background(pending, dns_client));
+    tokio::spawn(task);
+    handle
+}
+
+async fn background(
+    pending: Vec<super::plugin::PendingPlugin>,
+    dns_client: crate::app::SyncDnsClient,
+) {
+    let fail_all = |pending: Vec<super::plugin::PendingPlugin>, reason: String| {
+        warn!("cannot download plugins: {}", reason);
+        for plugin in pending {
+            plugin.slot.fail(reason.clone());
+        }
+    };
+    let options = match default_options() {
+        Ok(options) => options,
+        Err(err) => return fail_all(pending, format!("{:#}", err)),
+    };
+    let tls = match client_config(&options) {
+        Ok(tls) => Arc::new(tls),
+        Err(err) => return fail_all(pending, format!("{:#}", err)),
+    };
+
+    // One download per digest, as for a prefetch.
+    let mut groups: Vec<(Job, Vec<super::plugin::PendingPlugin>)> = Vec::new();
+    for plugin in pending {
+        if let Some((_, members)) = groups
+            .iter_mut()
+            .find(|(job, _)| job.sha256 == plugin.sha256)
+        {
+            members.push(plugin);
+            continue;
+        }
+        let url = match url::Url::parse(&plugin.url) {
+            Ok(url) => url,
+            Err(err) => {
+                plugin
+                    .slot
+                    .fail(format!("url [{}] is not a url: {}", plugin.url, err));
+                continue;
+            }
+        };
+        let path = options
+            .cache_dir
+            .join(&plugin.sha256)
+            .join(file_name_for(&url));
+        let job = Job {
+            name: plugin.name.clone(),
+            url,
+            sha256: plugin.sha256.clone(),
+            size: plugin.size,
+            path,
+        };
+        groups.push((job, vec![plugin]));
+    }
+
+    let permits = Arc::new(Semaphore::new(options.max_concurrent.max(1)));
+    let dial = Dial::Leaf(dns_client);
+    // Dropped with this future when it is aborted, which aborts every task.
+    let mut tasks = tokio::task::JoinSet::new();
+    for (job, members) in groups {
+        tasks.spawn(fetch_then_load(
+            job,
+            members,
+            tls.clone(),
+            dial.clone(),
+            permits.clone(),
+        ));
+    }
+    while tasks.join_next().await.is_some() {}
+}
+
+async fn fetch_then_load(
+    job: Job,
+    members: Vec<super::plugin::PendingPlugin>,
+    tls: Arc<ClientConfig>,
+    dial: Dial,
+    permits: Arc<Semaphore>,
+) {
+    let mut wait = RETRY_FIRST;
+    loop {
+        // A prefetch, or another instance, may have put it there meanwhile.
+        let check = job.clone();
+        if tokio::task::spawn_blocking(move || is_cached(&check))
+            .await
+            .unwrap_or(false)
+        {
+            break;
+        }
+        let attempt = {
+            let Ok(_permit) = permits.acquire().await else {
+                return;
+            };
+            info!(plugin = %job.name, url = %job.url, "downloading plugin in the background");
+            // Nobody listens for progress here; sending to a closed channel
+            // costs nothing.
+            let (tx, _) = mpsc::unbounded_channel();
+            download(0, &job, &tls, &tx, &dial, Some(STALL_TIMEOUT)).await
+        };
+        match attempt {
+            Ok(bytes) => {
+                info!(plugin = %job.name, bytes, "downloaded plugin");
+                break;
+            }
+            Err(err) => {
+                let reason = format!("{:#}", err);
+                warn!(
+                    plugin = %job.name,
+                    retry_in = ?wait,
+                    "failed to download plugin: {}",
+                    reason
+                );
+                for member in &members {
+                    member.slot.retrying(reason.clone());
+                }
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(RETRY_LAST);
+            }
+        }
+    }
+
+    for member in members {
+        let tag = member.slot.tag().to_string();
+        let (path, config, load_tag) = (job.path.clone(), member.config.clone(), tag.clone());
+        // Loading runs the library's initializers, and a plugin with a runtime
+        // of its own may wait for that runtime to come up: not on a thread
+        // the executor needs.
+        let loaded = tokio::task::spawn_blocking(move || unsafe {
+            super::plugin::load_outbound(&path, &load_tag, config)
+        })
+        .await;
+        match loaded {
+            Ok(Ok((stream, datagram))) => {
+                member.slot.fill(stream, datagram);
+                info!(tag = %tag, plugin = %job.name, "plugin outbound is ready");
+            }
+            Ok(Err(err)) => {
+                let reason = format!("failed to load plugin outbound [{}]: {}", tag, err);
+                warn!("{}; requests to it fail until a reload or restart", reason);
+                member.slot.fail(reason);
+            }
+            Err(err) => member
+                .slot
+                .fail(format!("loading plugin outbound [{}] failed: {}", tag, err)),
+        }
+    }
 }
 
 #[cfg(test)]

@@ -356,7 +356,12 @@ async fn health_check_task(
     health_check_success_percentage: u32,
     target: HealthCheckTarget,
 ) {
+    #[cfg(feature = "plugin")]
+    let mut plugin_ready = crate::app::outbound::plugin::plugin_outbound_ready();
     loop {
+        // What the checks below see covers every plugin ready so far.
+        #[cfg(feature = "plugin")]
+        plugin_ready.borrow_and_update();
         let last_active = Instant::now()
             .duration_since(*last_active.lock().await)
             .as_secs();
@@ -474,7 +479,16 @@ async fn health_check_task(
             }
         }
 
-        tokio::time::sleep(Duration::from_secs(check_interval as u64)).await;
+        let interval = tokio::time::sleep(Duration::from_secs(check_interval as u64));
+        #[cfg(feature = "plugin")]
+        tokio::select! {
+            _ = interval => {}
+            Ok(()) = plugin_ready.changed() => {
+                debug!("[{}] a plugin outbound became ready; checking again", network);
+            }
+        }
+        #[cfg(not(feature = "plugin"))]
+        interval.await;
     }
 }
 

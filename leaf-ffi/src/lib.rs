@@ -21,7 +21,8 @@ pub const ERR_RUNTIME_MANAGER: i32 = 7;
 pub const ERR_NO_CONFIG_FILE: i32 = 8;
 /// No data found.
 pub const ERR_NO_DATA: i32 = 9;
-/// At least one plugin the config names by url could not be downloaded.
+/// At least one plugin the config names by url could not be downloaded. A
+/// start only returns it with `PLUGIN_STRICT=1`.
 pub const ERR_PLUGIN_FETCH: i32 = 10;
 /// The caller cancelled the operation.
 pub const ERR_CANCELLED: i32 = 11;
@@ -201,7 +202,10 @@ pub type LeafFetchCallback =
 
 /// Downloads the plugins a config names by url and the cache does not yet
 /// hold, without starting anything. A later `leaf_run_*` with the same config
-/// then finds them in the cache and starts at once.
+/// then finds them in the cache and loads them as it starts. Without this, a
+/// start does not wait for them either: it downloads them in the background,
+/// and their outbounds fail requests until they are loaded (see
+/// `leaf_get_plugin_outbounds`).
 ///
 /// The cache directory comes from the `PLUGIN_CACHE_DIR` environment variable,
 /// read when this is called. It must be a directory only this app can write
@@ -362,6 +366,14 @@ pub unsafe extern "C" fn leaf_run_with_options(
 
 /// Starts leaf with a single-threaded runtime, on a successful start this function
 /// blocks the current thread.
+///
+/// A plugin outbound does not hold the start up. One whose plugin is not in
+/// the cache is downloaded and loaded in the background, and one whose plugin
+/// cannot be loaded stays unavailable; either way its requests fail at once
+/// until it is ready, so that a failover group moves on to its next outbound.
+/// `leaf_get_plugin_outbounds` says where each stands. With `PLUGIN_STRICT=1`
+/// the start instead downloads first and fails if any plugin outbound cannot
+/// be loaded, as `ERR_PLUGIN_FETCH` or `ERR_CONFIG`.
 ///
 /// @param rt_id A unique ID to associate this leaf instance, this is required when
 ///              calling subsequent FFI functions, e.g. reload, shutdown.
@@ -660,6 +672,67 @@ pub unsafe extern "C" fn leaf_get_since_last_active(
         }
         Ok(None) => ERR_NO_DATA,
         Err(e) => to_errno(e),
+    }
+}
+
+/// A plugin outbound is loaded and carries traffic.
+pub const LEAF_PLUGIN_READY: i32 = 0;
+/// A plugin outbound is being downloaded or loaded in the background; its
+/// requests fail until it is ready.
+pub const LEAF_PLUGIN_LOADING: i32 = 1;
+/// A plugin outbound cannot be loaded; its requests fail until a reload or
+/// restart.
+pub const LEAF_PLUGIN_FAILED: i32 = 2;
+
+/// Reports where each plugin outbound of a running instance stands.
+///
+/// The callback is invoked once per plugin outbound, on this thread, before
+/// this returns.
+///
+/// @param rt_id The ID of the leaf instance.
+/// @param context User-provided context pointer passed back to the callback.
+/// @param callback Arguments: tag; state, one of LEAF_PLUGIN_READY,
+///                 LEAF_PLUGIN_LOADING and LEAF_PLUGIN_FAILED; error, NULL
+///                 when there is none -- for LOADING, why the last download
+///                 attempt failed, for FAILED, why the outbound cannot load;
+///                 context. The strings are valid only during the callback.
+/// @return ERR_OK; ERR_RUNTIME_MANAGER for an instance that is not running;
+///         ERR_UNSUPPORTED for a build without plugins.
+#[no_mangle]
+#[allow(unused_variables)]
+pub unsafe extern "C" fn leaf_get_plugin_outbounds(
+    rt_id: u16,
+    context: *mut std::ffi::c_void,
+    callback: extern "C" fn(*const c_char, i32, *const c_char, *mut std::ffi::c_void),
+) -> i32 {
+    #[cfg(not(feature = "plugin"))]
+    return ERR_UNSUPPORTED;
+    #[cfg(feature = "plugin")]
+    {
+        use leaf::app::outbound::plugin::PluginOutboundState;
+        let manager = leaf::RUNTIME_MANAGER.lock().unwrap().get(&rt_id).cloned();
+        let Some(m) = manager else {
+            return to_errno(leaf::Error::RuntimeManager);
+        };
+        // Called from a non-async thread, as the other queries are.
+        for (tag, state) in m.blocking_plugin_outbound_states() {
+            let (code, error) = match state {
+                PluginOutboundState::Ready => (LEAF_PLUGIN_READY, None),
+                PluginOutboundState::Loading { last_error } => (LEAF_PLUGIN_LOADING, last_error),
+                PluginOutboundState::Failed(reason) => (LEAF_PLUGIN_FAILED, Some(reason)),
+            };
+            let Ok(tag) = std::ffi::CString::new(tag) else {
+                continue;
+            };
+            let error = error.and_then(|e| std::ffi::CString::new(e.replace('\0', " ")).ok());
+            callback(
+                tag.as_ptr(),
+                code,
+                error.as_ref().map_or(std::ptr::null(), |e| e.as_ptr()),
+                context,
+            );
+        }
+        ERR_OK
     }
 }
 
