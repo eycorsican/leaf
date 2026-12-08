@@ -101,9 +101,11 @@ impl Manager {
         transport_config.max_idle_timeout(Some(quinn::IdleTimeout::from(quinn::VarInt::from_u32(
             *crate::option::QUIC_MAX_IDLE_TIMEOUT_MS,
         ))));
-        transport_config.keep_alive_interval(Some(Duration::from_millis(
-            *crate::option::QUIC_KEEP_ALIVE_INTERVAL_MS,
-        )));
+        // 0 means off; quinn would read `Some(Duration::ZERO)` as "ping
+        // continuously".
+        let keep_alive = *crate::option::QUIC_KEEP_ALIVE_INTERVAL_MS;
+        transport_config
+            .keep_alive_interval((keep_alive > 0).then(|| Duration::from_millis(keep_alive)));
         transport_config
             .congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
         transport_config.receive_window(

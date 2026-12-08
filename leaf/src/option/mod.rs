@@ -475,9 +475,11 @@ lazy_static! {
 
     /// Handshakes a QUIC server runs at once; more are refused rather than
     /// queued, so a burst of reconnecting clients cannot slow every handshake
-    /// past the clients' dial timeout.
+    /// past the clients' dial timeout. Handshakes from distant, lossy clients
+    /// take seconds while costing little CPU, so this counts waiting more than
+    /// work: 256 refused healthy clients on a server with a few thousand.
     pub static ref QUIC_SERVER_MAX_HANDSHAKES: usize = {
-        get_env_var_or("QUIC_SERVER_MAX_HANDSHAKES", 256)
+        get_env_var_or("QUIC_SERVER_MAX_HANDSHAKES", 2048)
     };
 
     /// In-flight handshakes above which a QUIC server asks unvalidated peers to

@@ -158,9 +158,14 @@ impl Handler {
         transport_config.max_idle_timeout(Some(quinn::IdleTimeout::from(quinn::VarInt::from_u32(
             crate::option::get_env_var_or("QUIC_SERVER_MAX_IDLE_TIMEOUT_MS", 120_000),
         ))));
-        transport_config.keep_alive_interval(Some(Duration::from_millis(
-            crate::option::get_env_var_or("QUIC_SERVER_KEEP_ALIVE_INTERVAL_MS", 0),
-        )));
+        // 0 means off. quinn takes `Some(Duration::ZERO)` literally and pings
+        // again as soon as the previous ping is sent, so passing the default
+        // through turned every connection into a stream of PINGs that also
+        // kept abandoned connections from ever idling out.
+        let keep_alive: u64 =
+            crate::option::get_env_var_or("QUIC_SERVER_KEEP_ALIVE_INTERVAL_MS", 0);
+        transport_config
+            .keep_alive_interval((keep_alive > 0).then(|| Duration::from_millis(keep_alive)));
         transport_config
             .congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
         // quinn's windows suit one fast peer: a 10 MB send buffer and an
