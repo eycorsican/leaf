@@ -47,6 +47,12 @@ plugin-fetch = ["plugin", "leaf/plugin-fetch"]
 # outbound of its own, not linked in through the plugin ABI.
 # builtin=socks5-c
 plugin-socks5-c = ["plugin", "dep:cc"]
+# The Go plugins of leaf-plugins/go-bundle, which share one Go runtime and so
+# come as one library, built beforehand by scripts/build-go-bundle.sh and named
+# by LEAF_GO_BUNDLE_DIR: libleafgo.a, or libleafgo.so on Android, where Go has
+# no static library and the app ships it in its native libraries.
+# builtin=anytls builtin=shadowtls builtin=tls-go builtin=trojan-go
+plugin-go-bundle = ["plugin"]
 
 [dependencies]
 leaf = { path = "../leaf", default-features = false, optional = true }
