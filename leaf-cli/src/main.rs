@@ -20,14 +20,11 @@ fn get_version_string() -> String {
     }
 }
 
-#[cfg(debug_assertions)]
+/// Tokio's own default. Less is not safe: routing a connection by its
+/// resolved address dispatches the DNS query from inside that routing, and the
+/// nested futures overflowed 256 KiB on x86_64.
 fn default_thread_stack_size() -> usize {
     2 * 1024 * 1024
-}
-
-#[cfg(not(debug_assertions))]
-fn default_thread_stack_size() -> usize {
-    256 * 1024
 }
 
 #[derive(FromArgs)]
