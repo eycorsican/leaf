@@ -1852,6 +1852,23 @@ impl ExternalHandlers {
                          runtimes involved generally arbitrate but do not all promise to"
                     );
                 }
+            } else if cfg!(target_os = "android") {
+                // Bionic unmaps a library on its last dlclose even while
+                // threads still hold thread-local destructors that point into
+                // it, and Rust's std on Android registers those through
+                // pthread keys rather than __cxa_thread_atexit_impl, which is
+                // what pins the library on glibc and macOS. Any thread that
+                // ever ran plugin code -- the one that called leaf_run, a
+                // runtime worker -- then faults when it exits after the
+                // plugin was dropped. So on Android every plugin library
+                // stays mapped; reopening the same path later reuses the
+                // mapping.
+                debug!(
+                    plugin_path = %plugin_path,
+                    plugin = %metadata.name,
+                    "keeping plugin library mapped for the life of the process on Android"
+                );
+                core::mem::forget(Arc::clone(&lib));
             }
             let plugin = LoadedPlugin {
                 lib: Some(lib.clone()),
