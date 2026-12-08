@@ -104,19 +104,24 @@ func writeLastError(
 // --- stream engine ---------------------------------------------------------
 
 //export leafabi_stream_create
-func leafabi_stream_create(args *C.EngineCreateArgs) (result unsafe.Pointer) {
+func leafabi_stream_create(slot C.int, args *C.EngineCreateArgs) (result unsafe.Pointer) {
+	state := slotAt(slot)
+	if state == nil {
+		return nil
+	}
+	streamCreateError := &state.streamCreate
 	var host Host
 	if args != nil {
-		host = hostFromCallbacks(args.host_callbacks)
+		host = hostFromCallbacks(args.host_callbacks, state.logTarget)
 	}
-	defer recoverCreate(&streamCreateError, host, &result)
+	defer recoverCreate(streamCreateError, host, &result)
 
-	spec := registered.Stream
+	spec := state.plugin.Stream
 	if spec == nil {
 		streamCreateError.set(StatusUnsupported, "this plugin exports no stream engine")
 		return nil
 	}
-	created, err := createArgsFrom(args)
+	created, err := createArgsFrom(args, host)
 	if err != nil {
 		host.Log(LevelError, err.Error())
 		streamCreateError.set(statusOf(err), err.Error())
@@ -268,6 +273,7 @@ func leafabi_stream_close(
 
 //export leafabi_stream_last_error
 func leafabi_stream_last_error(
+	slot C.int,
 	p unsafe.Pointer,
 	code *C.leaf_engine_status_t,
 	output *C.uint8_t,
@@ -277,7 +283,11 @@ func leafabi_stream_last_error(
 	inst, _, ok := loadInstance(p)
 	defer recoverStatus(inst, &status, written)
 	if !ok {
-		last, text := streamCreateError.get()
+		failed := noSlotError
+		if state := slotAt(slot); state != nil {
+			failed = &state.streamCreate
+		}
+		last, text := failed.get()
 		return writeLastError(last, text, code, output, outputCap, written)
 	}
 	return writeLastError(inst.errCode, inst.errText, code, output, outputCap, written)
@@ -314,19 +324,24 @@ func leafabi_stream_output_batch(p unsafe.Pointer, side C.leaf_stream_side_t) (v
 // --- datagram engine -------------------------------------------------------
 
 //export leafabi_datagram_create
-func leafabi_datagram_create(args *C.EngineCreateArgs) (result unsafe.Pointer) {
+func leafabi_datagram_create(slot C.int, args *C.EngineCreateArgs) (result unsafe.Pointer) {
+	state := slotAt(slot)
+	if state == nil {
+		return nil
+	}
+	datagramCreateError := &state.datagramCreate
 	var host Host
 	if args != nil {
-		host = hostFromCallbacks(args.host_callbacks)
+		host = hostFromCallbacks(args.host_callbacks, state.logTarget)
 	}
-	defer recoverCreate(&datagramCreateError, host, &result)
+	defer recoverCreate(datagramCreateError, host, &result)
 
-	spec := registered.Datagram
+	spec := state.plugin.Datagram
 	if spec == nil {
 		datagramCreateError.set(StatusUnsupported, "this plugin exports no datagram engine")
 		return nil
 	}
-	created, err := createArgsFrom(args)
+	created, err := createArgsFrom(args, host)
 	if err != nil {
 		host.Log(LevelError, err.Error())
 		datagramCreateError.set(statusOf(err), err.Error())
@@ -506,6 +521,7 @@ func leafabi_datagram_max_address_size(
 
 //export leafabi_datagram_last_error
 func leafabi_datagram_last_error(
+	slot C.int,
 	p unsafe.Pointer,
 	code *C.leaf_engine_status_t,
 	output *C.uint8_t,
@@ -515,7 +531,11 @@ func leafabi_datagram_last_error(
 	inst, _, ok := loadInstance(p)
 	defer recoverStatus(inst, &status, written)
 	if !ok {
-		last, text := datagramCreateError.get()
+		failed := noSlotError
+		if state := slotAt(slot); state != nil {
+			failed = &state.datagramCreate
+		}
+		last, text := failed.get()
 		return writeLastError(last, text, code, output, outputCap, written)
 	}
 	return writeLastError(inst.errCode, inst.errText, code, output, outputCap, written)

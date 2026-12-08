@@ -40,5 +40,5 @@ import "C"
 // the ABI says the value is the host's own business.
 func testHost(hostCtx uintptr) Host {
 	callbacks := C.leafabi_test_callbacks(C.uintptr_t(hostCtx))
-	return hostFromCallbacks(&callbacks)
+	return hostFromCallbacks(&callbacks, nil)
 }

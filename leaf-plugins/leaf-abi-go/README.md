@@ -67,7 +67,7 @@ calling into memory the host has reclaimed.
 
 ## The one rule about direction
 
-`Register` must be called from `init`, and the SDK calls out to C from there to
+`Register` (or `RegisterBundle`) must be called from `init`, and the SDK calls out to C from there to
 fill the descriptor in.
 
 It cannot work the other way round. A thread that enters Go is bound to the Go
@@ -87,6 +87,47 @@ as AnyTLS, can do.
 number in it rather than an address. The SDK holds it as an integer throughout
 and turns it back into a pointer only in C. Held as a Go pointer, a value like
 `1` stops the process the first time the runtime copies a stack that holds it.
+
+## Bundles: several plugins linked into an application
+
+iOS will not load code from a file, and Android will not from anywhere an app
+can write, so there leaf runs plugins linked in at build time, named by
+`builtin`. A Go plugin brings the Go runtime with it, and one binary can hold
+only one, so the Go plugins an application ships are linked in together, as
+one bundle: a main package that registers them all,
+
+```go
+func init() {
+    leafabi.RegisterBundle(
+        leafabi.BundleEntry{Builtin: "anytls", Plugin: anytls.Plugin()},
+        leafabi.BundleEntry{Builtin: "shadowtls", Plugin: shadowtls.Plugin()},
+    )
+}
+```
+
+built with `go build -buildmode=c-archive -tags leafabi_bundle`. Each plugin
+gets a descriptor of its own, which is all the host ever sees, so the ABI is
+the one a c-shared plugin speaks; the shims that tell the plugins apart are the
+SDK's. The application registers each one under its `Builtin` name:
+
+```c
+for (size_t i = 0; i < leafabi_bundle_count(); i++) {
+    const char* name;
+    leafabi_descriptor_fn get_descriptor;
+    leafabi_bundle_entry(i, &name, &get_descriptor);
+    leaf_register_plugin(name, get_descriptor);
+}
+```
+
+which is what leaf-ffi's `plugin-go-bundle` feature does. Neither call enters
+Go, for the reason the section above gives. The tag leaves out
+`leaf_plugin_get_descriptor`, so the bundle exports nothing a C plugin linked
+beside it could collide with. A bundle holds up to 16 plugins.
+
+A plugin that is to go into a bundle keeps its code in a package other than
+`main`, exporting a function that returns its `leafabi.Plugin`, and keeps a
+`main` of a few lines that registers it for the c-shared build.
+`../go-bundle` is the bundle of the in-tree plugins.
 
 ## Libraries with a client of their own
 

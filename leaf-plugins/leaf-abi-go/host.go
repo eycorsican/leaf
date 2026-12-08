@@ -13,10 +13,6 @@ import (
 	"unsafe"
 )
 
-// logTarget is the target every message from this plugin is filed under. Set
-// once, from leafabi_prepare_descriptor, before any engine exists.
-var logTarget *C.char
-
 // staticCString copies s into memory that is never freed.
 //
 // The ABI requires the descriptor's strings to stay valid for as long as the
@@ -39,6 +35,9 @@ type hostState struct {
 	revoked bool
 	log     C.leaf_host_log_fn
 	wake    C.leaf_host_wake_fn
+	// target is the log target of the plugin the instance belongs to: a
+	// string that outlives the library, or nil.
+	target *C.char
 	// ctx is host_ctx, held as an integer. It is opaque: leaf puts an
 	// instance number in it, not an address, and a Go pointer whose value is
 	// 1 stops the process the first time the runtime copies a stack that
@@ -74,7 +73,7 @@ func (h Host) Log(level Level, message string) {
 		h.s.log,
 		h.s.ctx,
 		C.leaf_log_level_t(level),
-		logTarget,
+		h.s.target,
 		ptr,
 		C.size_t(len(buf)),
 	)
@@ -141,8 +140,8 @@ func (h Host) revoke() {
 // hostFromCallbacks copies the callbacks out of the create arguments. The
 // struct is borrowed only for the create call, so nothing may point into it
 // afterwards.
-func hostFromCallbacks(callbacks *C.HostCallbacks) Host {
-	state := &hostState{}
+func hostFromCallbacks(callbacks *C.HostCallbacks, target *C.char) Host {
+	state := &hostState{target: target}
 	if callbacks != nil && uintptr(callbacks.size) >= uintptr(C.LEAF_HOST_CALLBACKS_REQUIRED_SIZE) {
 		state.log = callbacks.log
 		state.wake = callbacks.wake
