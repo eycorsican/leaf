@@ -1157,6 +1157,14 @@ impl AsyncRead for EngineStream {
                 ))));
             }
 
+            // An engine that works on threads of its own can finish decoding
+            // between the drain above and the state just read. Its output is
+            // the stream's, and past the peer's end it may be all that is
+            // left of it, so it is taken before anything is concluded.
+            if (flags & STREAM_ENGINE_STATE_HAS_APP_OUTPUT) != 0 && self.drain_app_output()? > 0 {
+                continue;
+            }
+
             if self.net_close_sent {
                 // The peer is gone and the engine has nothing left to decode,
                 // so this is a clean end of stream.

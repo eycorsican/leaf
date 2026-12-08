@@ -47,6 +47,7 @@ type ConnEngine struct {
 	closedAppIn     bool
 	closedNetIn     bool
 	peerClosed      bool
+	readDone        bool
 	transportClosed bool
 	fatal           error
 }
@@ -224,6 +225,16 @@ func (e *ConnEngine) PollState() StateFlags {
 		!e.closedAppIn && e.appIn.Len() >= e.maxAppIn {
 		flags |= StateBlocked
 	}
+	// The peer has closed, but the goroutines may still hold the last of its
+	// bytes: memConn hands input over before the wrapped conn has decoded it,
+	// so netIn can be empty while a final record is still on its way to
+	// appOut. A host that saw no output and nothing pending would take that
+	// for the end of the stream and lose the record. So the engine is busy
+	// until the read side has finished, which wakes the host.
+	if e.fatal == nil && !e.transportClosed && e.closedNetIn && !e.readDone &&
+		e.netOut.Len() == 0 && e.appOut.Len() == 0 {
+		flags |= StateBlocked
+	}
 	return flags
 }
 
@@ -337,6 +348,14 @@ func (e *ConnEngine) setFatalLocked(err error) {
 }
 
 func (e *ConnEngine) run() {
+	// However the read side ends -- the peer's end, a failure, a failed
+	// handshake -- the host may be waiting on it; see PollState.
+	defer func() {
+		e.mu.Lock()
+		e.readDone = true
+		e.notifyLocked()
+		e.mu.Unlock()
+	}()
 	if e.handshake != nil {
 		if err := e.handshake(e.outer); err != nil {
 			e.mu.Lock()

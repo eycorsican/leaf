@@ -432,6 +432,88 @@ func TestConnEngineReportsBlockedWhileItsWriterIsBusy(t *testing.T) {
 	}
 }
 
+// The peer's last bytes can arrive together with its end. memConn hands them
+// to the wrapped conn before it has decoded them, so for a while netIn is
+// empty and appOut is too, though a record is still on its way. If the host
+// closes the network side then and the engine says nothing is in progress,
+// the host takes that for the end of the stream and the record is lost: a
+// shadowsocks layer over ShadowTLS failed with "early eof" a few times in a
+// hundred against sing-box. The engine stays busy until its read side ends.
+func TestConnEngineKeepsTheTailAfterThePeerCloses(t *testing.T) {
+	took := make(chan struct{})
+	release := make(chan struct{})
+	engine, err := NewConnEngine(ConnEngineConfig{
+		Wrap: func(inner net.Conn) (net.Conn, error) {
+			return &slowDecodingConn{Conn: inner, took: took, release: release}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewConnEngine failed: %v", err)
+	}
+	defer engine.Destroy()
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+
+	if _, err := engine.Push(SideNet, []byte("tail")); err != nil {
+		t.Fatalf("push(net) failed: %v", err)
+	}
+	select {
+	case <-took:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the read loop never took the pushed input")
+	}
+	if err := engine.Close(CloseNet); err != nil {
+		t.Fatalf("close(net) failed: %v", err)
+	}
+	if flags := engine.PollState(); !flags.Has(StateBlocked) || flags.Has(StateHasAppOutput) {
+		t.Fatalf("state = %#x with input still being decoded, want StateBlocked", uint32(flags))
+	}
+
+	close(release)
+	deadline := time.Now().Add(2 * time.Second)
+	for !engine.PollState().Has(StateHasAppOutput) {
+		if time.Now().After(deadline) {
+			t.Fatal("the decoded tail never became application output")
+		}
+		time.Sleep(drivePeriod)
+	}
+	out := make([]byte, 16)
+	n, err := engine.Pull(SideApp, out)
+	if err != nil || string(out[:n]) != "tail" {
+		t.Fatalf("pull(app) = %q, %v; want \"tail\"", out[:n], err)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for engine.PollState().Has(StateBlocked) {
+		if time.Now().After(deadline) {
+			t.Fatal("StateBlocked never cleared once the read side ended")
+		}
+		time.Sleep(drivePeriod)
+	}
+}
+
+// slowDecodingConn's reads take the input, say so on took, then hold it until
+// release is closed: a decoder still working on a record.
+type slowDecodingConn struct {
+	net.Conn
+	took    chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (c *slowDecodingConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.once.Do(func() { close(c.took) })
+		<-c.release
+	}
+	return n, err
+}
+
 // stallingConn's writes wait until release is closed.
 type stallingConn struct {
 	net.Conn
