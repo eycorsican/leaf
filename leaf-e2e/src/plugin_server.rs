@@ -165,7 +165,15 @@ impl PluginServer {
     /// verification tool, whose configs name the port. `0` lets the system
     /// pick, which is what every case does.
     pub async fn start_on(port: u16) -> Result<Self> {
-        let (ca, chain, key) = issue_certificate()?;
+        Self::start_bound(std::net::Ipv4Addr::LOCALHOST.into(), port, &[]).await
+    }
+
+    /// The same, listening on `bind` and with `names` -- host names or
+    /// addresses -- on the certificate as well as the loopback ones: for the
+    /// development server an emulator or a phone downloads from, at an address
+    /// other than this machine's loopback.
+    pub async fn start_bound(bind: std::net::IpAddr, port: u16, names: &[String]) -> Result<Self> {
+        let (ca, chain, key) = issue_certificate(names)?;
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let mut config = rustls::ServerConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
@@ -176,9 +184,9 @@ impl PluginServer {
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
 
-        let listener = TcpListener::bind(("127.0.0.1", port))
+        let listener = TcpListener::bind((bind, port))
             .await
-            .with_context(|| format!("binding 127.0.0.1:{}", port))?;
+            .with_context(|| format!("binding {}:{}", bind, port))?;
         let addr = listener.local_addr()?;
         let state = Arc::new(State::default());
         let serving = state.clone();
@@ -409,8 +417,11 @@ where
     }
 }
 
-/// A CA, and a certificate from it for the loopback address and `localhost`.
-fn issue_certificate() -> Result<(
+/// A CA, and a certificate from it for the loopback address, `localhost`, and
+/// `names`.
+fn issue_certificate(
+    names: &[String],
+) -> Result<(
     CertificateDer<'static>,
     Vec<CertificateDer<'static>>,
     PrivateKeyDer<'static>,
@@ -423,8 +434,9 @@ fn issue_certificate() -> Result<(
     let ca_key = rcgen::KeyPair::generate()?;
     let ca = ca_params.self_signed(&ca_key)?;
 
-    let mut params =
-        rcgen::CertificateParams::new(vec!["localhost".to_string(), "127.0.0.1".to_string()])?;
+    let mut subject = vec!["localhost".to_string(), "127.0.0.1".to_string()];
+    subject.extend(names.iter().cloned());
+    let mut params = rcgen::CertificateParams::new(subject)?;
     params
         .distinguished_name
         .push(rcgen::DnType::CommonName, "leaf-e2e plugin server");

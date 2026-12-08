@@ -1,1 +1,6 @@
 language = "C"
+
+[export]
+# Functions leaf-ffi imports from the plugins it links in, not part of its own
+# API: the Go bundle declares its own in leafgo_bundle.h.
+exclude = ["leafabi_bundle_count", "leafabi_bundle_entry", "leaf_plugin_socks5_c_get_descriptor"]
