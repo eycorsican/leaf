@@ -2116,6 +2116,347 @@ impl OutboundDatagramHandler for ExternalOutboundDatagramHandlerProxy {
     }
 }
 
+/// Makes a plugin outbound that cannot be loaded fail the start, as it did
+/// before plugins could load in the background: `1` or `true`. Read at each
+/// start and reload.
+pub const ENV_STRICT: &str = "PLUGIN_STRICT";
+
+/// Whether a plugin outbound that is not ready when the outbounds are built
+/// fails the start (or reload) rather than loading in the background.
+pub fn strict() -> bool {
+    std::env::var(ENV_STRICT)
+        .map(|v| matches!(v.trim(), "1" | "true"))
+        .unwrap_or(false)
+}
+
+/// Where a plugin outbound stands, as an app sees it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PluginOutboundState {
+    /// Loaded, and carrying traffic.
+    Ready,
+    /// Being downloaded, or loaded, in the background. Requests to it fail
+    /// until it is ready. `last_error` is why the last download attempt
+    /// failed, while it retries.
+    Loading { last_error: Option<String> },
+    /// Cannot be loaded. Requests to it fail until a reload or a restart.
+    Failed(String),
+}
+
+enum SlotState {
+    Loading {
+        last_error: Option<String>,
+    },
+    Ready {
+        stream: Option<AnyOutboundStreamHandler>,
+        datagram: Option<AnyOutboundDatagramHandler>,
+    },
+    Failed(String),
+}
+
+/// Bumped each time a plugin outbound becomes ready. A group that measured
+/// its members, such as failover, found a loading one unreachable and ranked
+/// it last; it measures again on this rather than at its next interval, which
+/// is minutes away, so the plugin is used as soon as it can be.
+static PLUGIN_OUTBOUND_READY: LazyLock<tokio::sync::watch::Sender<u64>> =
+    LazyLock::new(|| tokio::sync::watch::Sender::new(0));
+
+/// Changes each time a plugin outbound becomes ready.
+pub fn plugin_outbound_ready() -> tokio::sync::watch::Receiver<u64> {
+    PLUGIN_OUTBOUND_READY.subscribe()
+}
+
+/// One plugin outbound, and what it can do right now.
+///
+/// A plugin outbound whose plugin is not there when the outbounds are built --
+/// not downloaded yet, or not loadable -- still gets an outbound, made of
+/// [`PendingStreamHandler`] and [`PendingDatagramHandler`] over one of these.
+/// Until the slot is filled every request to it fails at once, before
+/// anything is dialed, which is what lets a failover group move on to the next
+/// outbound; once it is filled, the same outbound carries traffic. It has to
+/// be the same object: a group holds its members from the moment it is built,
+/// so an outbound replaced later is one the group never sees.
+pub struct PluginOutboundSlot {
+    tag: String,
+    state: RwLock<SlotState>,
+}
+
+impl PluginOutboundSlot {
+    fn with(tag: &str, state: SlotState) -> Arc<Self> {
+        Arc::new(Self {
+            tag: tag.to_string(),
+            state: RwLock::new(state),
+        })
+    }
+
+    /// For an outbound loaded when it was built, which only reports a state.
+    pub fn ready(tag: &str) -> Arc<Self> {
+        Self::with(
+            tag,
+            SlotState::Ready {
+                stream: None,
+                datagram: None,
+            },
+        )
+    }
+
+    pub fn loading(tag: &str) -> Arc<Self> {
+        Self::with(tag, SlotState::Loading { last_error: None })
+    }
+
+    pub fn failed(tag: &str, reason: String) -> Arc<Self> {
+        Self::with(tag, SlotState::Failed(reason))
+    }
+
+    pub fn tag(&self) -> &str {
+        &self.tag
+    }
+
+    pub fn state(&self) -> PluginOutboundState {
+        match &*self.state.read().unwrap() {
+            SlotState::Loading { last_error } => PluginOutboundState::Loading {
+                last_error: last_error.clone(),
+            },
+            SlotState::Ready { .. } => PluginOutboundState::Ready,
+            SlotState::Failed(reason) => PluginOutboundState::Failed(reason.clone()),
+        }
+    }
+
+    /// Puts the loaded plugin's handlers in place; requests from now on go to
+    /// them.
+    pub fn fill(
+        &self,
+        stream: Option<AnyOutboundStreamHandler>,
+        datagram: Option<AnyOutboundDatagramHandler>,
+    ) {
+        *self.state.write().unwrap() = SlotState::Ready { stream, datagram };
+        PLUGIN_OUTBOUND_READY.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    /// Records why the latest attempt failed, while another is still to come.
+    pub fn retrying(&self, reason: String) {
+        let mut state = self.state.write().unwrap();
+        if let SlotState::Loading { last_error } = &mut *state {
+            *last_error = Some(reason);
+        }
+    }
+
+    pub fn fail(&self, reason: String) {
+        *self.state.write().unwrap() = SlotState::Failed(reason);
+    }
+
+    fn not_ready(&self, state: &SlotState) -> io::Error {
+        match state {
+            SlotState::Loading { .. } => io::Error::new(
+                io::ErrorKind::NotConnected,
+                format!("plugin outbound [{}] is still loading", self.tag),
+            ),
+            SlotState::Failed(reason) => io::Error::new(
+                io::ErrorKind::NotConnected,
+                format!("plugin outbound [{}] is unavailable: {}", self.tag, reason),
+            ),
+            SlotState::Ready { .. } => io::Error::other(format!(
+                "plugin outbound [{}] does not handle this kind of traffic",
+                self.tag
+            )),
+        }
+    }
+
+    fn stream(&self) -> io::Result<AnyOutboundStreamHandler> {
+        let state = self.state.read().unwrap();
+        match &*state {
+            SlotState::Ready {
+                stream: Some(stream),
+                ..
+            } => Ok(stream.clone()),
+            other => Err(self.not_ready(other)),
+        }
+    }
+
+    fn datagram(&self) -> io::Result<AnyOutboundDatagramHandler> {
+        let state = self.state.read().unwrap();
+        match &*state {
+            SlotState::Ready {
+                datagram: Some(datagram),
+                ..
+            } => Ok(datagram.clone()),
+            other => Err(self.not_ready(other)),
+        }
+    }
+}
+
+/// Whether a session set up for a handler that said `connect` can still be
+/// handed to it, given what the dispatcher dialed.
+fn dialed_for(connect: &OutboundConnect, dialed: bool) -> bool {
+    match connect {
+        OutboundConnect::Proxy(..) | OutboundConnect::Direct => dialed,
+        _ => true,
+    }
+}
+
+/// The stream half of a plugin outbound that was not ready when it was built.
+pub struct PendingStreamHandler(pub Arc<PluginOutboundSlot>);
+
+#[async_trait]
+impl OutboundStreamHandler for PendingStreamHandler {
+    fn connect_addr(&self) -> OutboundConnect {
+        // Unknown until ready, so that nothing is dialed for a request that is
+        // about to fail.
+        self.0
+            .stream()
+            .map(|h| h.connect_addr())
+            .unwrap_or(OutboundConnect::Unknown)
+    }
+
+    fn bounds_own_handshake(&self) -> bool {
+        self.0
+            .stream()
+            .map(|h| h.bounds_own_handshake())
+            .unwrap_or(false)
+    }
+
+    async fn handle<'a>(
+        &'a self,
+        sess: &'a Session,
+        lhs: Option<&mut AnyStream>,
+        stream: Option<AnyStream>,
+    ) -> io::Result<AnyStream> {
+        let handler = self.0.stream()?;
+        // Ready since connect_addr was asked, and so nothing was dialed for a
+        // handler that needs a connection: this one request is lost.
+        if !dialed_for(&handler.connect_addr(), stream.is_some()) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                format!(
+                    "plugin outbound [{}] became ready while this request was set up",
+                    self.0.tag
+                ),
+            ));
+        }
+        handler.handle(sess, lhs, stream).await
+    }
+}
+
+/// The datagram half of a plugin outbound that was not ready when it was
+/// built.
+pub struct PendingDatagramHandler(pub Arc<PluginOutboundSlot>);
+
+#[async_trait]
+impl OutboundDatagramHandler for PendingDatagramHandler {
+    fn connect_addr(&self) -> OutboundConnect {
+        self.0
+            .datagram()
+            .map(|h| h.connect_addr())
+            .unwrap_or(OutboundConnect::Unknown)
+    }
+
+    fn bounds_own_handshake(&self) -> bool {
+        self.0
+            .datagram()
+            .map(|h| h.bounds_own_handshake())
+            .unwrap_or(false)
+    }
+
+    fn transport_type(&self) -> DatagramTransportType {
+        self.0
+            .datagram()
+            .map(|h| h.transport_type())
+            .unwrap_or(DatagramTransportType::Unknown)
+    }
+
+    async fn handle<'a>(
+        &'a self,
+        sess: &'a Session,
+        transport: Option<AnyOutboundTransport>,
+    ) -> io::Result<AnyOutboundDatagram> {
+        let handler = self.0.datagram()?;
+        if !dialed_for(&handler.connect_addr(), transport.is_some()) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                format!(
+                    "plugin outbound [{}] became ready while this request was set up",
+                    self.0.tag
+                ),
+            ));
+        }
+        handler.handle(sess, transport).await
+    }
+}
+
+/// A plugin outbound waiting for its plugin to be downloaded.
+pub struct PendingPlugin {
+    pub slot: Arc<PluginOutboundSlot>,
+    /// The name the config gave the plugin.
+    pub name: String,
+    pub url: String,
+    /// Lowercase hex.
+    pub sha256: String,
+    pub size: Option<u64>,
+    pub config: PluginOutboundConfig,
+}
+
+/// What building the outbounds found out about the plugin outbounds.
+#[derive(Default)]
+pub struct PluginOutbounds {
+    pub slots: Vec<Arc<PluginOutboundSlot>>,
+    pub pending: Vec<PendingPlugin>,
+}
+
+impl PluginOutbounds {
+    /// Starts downloading what is pending, in the background, adding the
+    /// task's handle to `abort_handles` so that a reload or a shutdown stops
+    /// it; returns every slot.
+    pub fn start(
+        self,
+        dns_client: crate::app::SyncDnsClient,
+        abort_handles: &mut Vec<futures::future::AbortHandle>,
+    ) -> Vec<Arc<PluginOutboundSlot>> {
+        #[cfg(feature = "plugin-fetch")]
+        if !self.pending.is_empty() {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                abort_handles.push(super::plugin_fetch::spawn_background(
+                    self.pending,
+                    dns_client,
+                ));
+            } else {
+                for plugin in self.pending {
+                    plugin
+                        .slot
+                        .fail("there is no runtime to download it on".to_string());
+                }
+            }
+        }
+        #[cfg(not(feature = "plugin-fetch"))]
+        let _ = (dns_client, abort_handles);
+        self.slots
+    }
+}
+
+/// Loads a plugin library for one outbound, outside any outbound manager, and
+/// returns the handlers to put in its [`PluginOutboundSlot`]. The handlers
+/// hold the library, so it stays mapped while they are in use.
+///
+/// # Safety
+///
+/// As for [`ExternalHandlers::new_handler`]: loading a library runs its code.
+pub unsafe fn load_outbound(
+    path: &Path,
+    tag: &str,
+    settings: PluginOutboundConfig,
+) -> io::Result<(
+    Option<AnyOutboundStreamHandler>,
+    Option<AnyOutboundDatagramHandler>,
+)> {
+    let mut handlers = ExternalHandlers::new();
+    handlers.new_handler(path.as_os_str(), tag, settings)?;
+    let stream = handlers
+        .get_stream_handler(tag)
+        .map(|h| Arc::new(ExternalOutboundStreamHandlerProxy(h)) as AnyOutboundStreamHandler);
+    let datagram = handlers
+        .get_datagram_handler(tag)
+        .map(|h| Arc::new(ExternalOutboundDatagramHandlerProxy(h)) as AnyOutboundDatagramHandler);
+    Ok((stream, datagram))
+}
+
 /// Resolves a configured plugin path into one the dynamic loader cannot
 /// reinterpret.
 ///
@@ -4338,5 +4679,140 @@ mod tests {
             err.contains("no builtin plugin is registered as [t-missing]"),
             "{err}"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Plugin outbounds that were not ready when they were built.
+
+    /// A stream handler that takes whatever the previous layer hands it, so
+    /// that the tests need no network.
+    struct PassThrough;
+
+    #[async_trait]
+    impl OutboundStreamHandler for PassThrough {
+        fn connect_addr(&self) -> OutboundConnect {
+            OutboundConnect::Next
+        }
+
+        async fn handle<'a>(
+            &'a self,
+            _sess: &'a Session,
+            _lhs: Option<&mut AnyStream>,
+            stream: Option<AnyStream>,
+        ) -> io::Result<AnyStream> {
+            stream.ok_or_else(|| io::Error::other("no stream"))
+        }
+    }
+
+    /// One that needs the dispatcher to have dialed for it.
+    struct Dialing;
+
+    #[async_trait]
+    impl OutboundStreamHandler for Dialing {
+        fn connect_addr(&self) -> OutboundConnect {
+            OutboundConnect::Proxy(Network::Tcp, "127.0.0.1".to_string(), 9)
+        }
+
+        async fn handle<'a>(
+            &'a self,
+            _sess: &'a Session,
+            _lhs: Option<&mut AnyStream>,
+            stream: Option<AnyStream>,
+        ) -> io::Result<AnyStream> {
+            stream.ok_or_else(|| io::Error::other("no stream"))
+        }
+    }
+
+    fn a_stream() -> AnyStream {
+        Box::new(tokio::io::duplex(64).0)
+    }
+
+    #[test]
+    fn a_loading_plugin_outbound_fails_at_once_and_dials_nothing() {
+        let slot = PluginOutboundSlot::loading("p");
+        let stream = PendingStreamHandler(slot.clone());
+        let datagram = PendingDatagramHandler(slot.clone());
+        assert!(matches!(stream.connect_addr(), OutboundConnect::Unknown));
+        assert!(matches!(datagram.connect_addr(), OutboundConnect::Unknown));
+        assert_eq!(datagram.transport_type(), DatagramTransportType::Unknown);
+        assert_eq!(
+            slot.state(),
+            PluginOutboundState::Loading { last_error: None }
+        );
+
+        let sess = Session::default();
+        let err = match block_on(stream.handle(&sess, None, None)) {
+            Ok(_) => panic!("a loading outbound handled a request"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::NotConnected);
+        assert!(err.to_string().contains("[p] is still loading"), "{err}");
+        assert!(block_on(datagram.handle(&sess, None)).is_err());
+
+        slot.retrying("HTTP 404".to_string());
+        assert_eq!(
+            slot.state(),
+            PluginOutboundState::Loading {
+                last_error: Some("HTTP 404".to_string())
+            }
+        );
+    }
+
+    #[test]
+    fn a_filled_plugin_outbound_carries_what_it_has_and_refuses_the_rest() {
+        let slot = PluginOutboundSlot::loading("p");
+        let stream = PendingStreamHandler(slot.clone());
+        let datagram = PendingDatagramHandler(slot.clone());
+        slot.fill(Some(Arc::new(PassThrough)), None);
+        assert_eq!(slot.state(), PluginOutboundState::Ready);
+        assert!(matches!(stream.connect_addr(), OutboundConnect::Next));
+
+        let sess = Session::default();
+        assert!(block_on(stream.handle(&sess, None, Some(a_stream()))).is_ok());
+        let err = match block_on(datagram.handle(&sess, None)) {
+            Ok(_) => panic!("a stream-only plugin handled a datagram"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string()
+                .contains("does not handle this kind of traffic"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_failed_plugin_outbound_says_why() {
+        let slot = PluginOutboundSlot::failed("p", "the ABI is too old".to_string());
+        let stream = PendingStreamHandler(slot.clone());
+        let err = match block_on(stream.handle(&Session::default(), None, None)) {
+            Ok(_) => panic!("a failed outbound handled a request"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string()
+                .contains("[p] is unavailable: the ABI is too old"),
+            "{err}"
+        );
+        assert_eq!(
+            slot.state(),
+            PluginOutboundState::Failed("the ABI is too old".to_string())
+        );
+    }
+
+    /// Filled between the dispatcher asking where to connect -- nowhere, then
+    /// -- and handing the request over: that request is lost, not handed to a
+    /// handler with no connection.
+    #[test]
+    fn a_request_set_up_before_the_plugin_was_ready_is_refused() {
+        let slot = PluginOutboundSlot::loading("p");
+        let stream = PendingStreamHandler(slot.clone());
+        assert!(matches!(stream.connect_addr(), OutboundConnect::Unknown));
+        slot.fill(Some(Arc::new(Dialing)), None);
+        let err = match block_on(stream.handle(&Session::default(), None, None)) {
+            Ok(_) => panic!("handed a request with no connection to a dialing handler"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("became ready"), "{err}");
+        assert!(block_on(stream.handle(&Session::default(), None, Some(a_stream()))).is_ok());
     }
 }

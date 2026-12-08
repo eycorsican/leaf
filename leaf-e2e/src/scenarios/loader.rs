@@ -12,6 +12,8 @@ use serde_json::json;
 
 use crate::fixtures::Fixture;
 use crate::net;
+use leaf::app::outbound::plugin::PluginOutboundState;
+
 use crate::node::{cfg, Node};
 use crate::scenario::{boxed, Scenario, Tag};
 
@@ -20,6 +22,13 @@ pub fn scenarios() -> Vec<Scenario> {
         Scenario::new("loader/rejects-missing-library", "loader", || {
             boxed(rejects_missing_library())
         })
+        .tags([Tag::Native])
+        .timeout(Duration::from_secs(20)),
+        Scenario::new(
+            "loader/a-library-that-cannot-load-leaves-its-outbound-unavailable",
+            "loader",
+            || boxed(a_library_that_cannot_load_leaves_its_outbound_unavailable()),
+        )
         .tags([Tag::Native])
         .timeout(Duration::from_secs(20)),
         Scenario::new("loader/rejects-empty-path", "loader", || {
@@ -110,6 +119,26 @@ async fn rejects_missing_library() -> Result<()> {
         error
     );
     Ok(())
+}
+
+/// Without `PLUGIN_STRICT` the same library costs only its own outbound: the
+/// node starts, and the outbound fails its requests and says why.
+async fn a_library_that_cannot_load_leaves_its_outbound_unavailable() -> Result<()> {
+    let missing = std::env::temp_dir().join("leaf-e2e-there-is-no-such-plugin.dylib");
+    let node = Node::new("client")
+        .socks_inbound()?
+        .outbound(json!({"protocol": "direct", "tag": "direct"}))
+        .outbound(cfg::plugin("broken", &missing, None, ""))
+        .start()
+        .await?;
+    let state = node.plugin_state("broken").await?;
+    ensure!(
+        matches!(&state, PluginOutboundState::Failed(reason)
+            if reason.contains("failed to load plugin outbound [broken]")),
+        "unexpected state: {:?}",
+        state
+    );
+    node.shutdown().await
 }
 
 /// An omitted path is a config mistake, and must be reported as one rather than

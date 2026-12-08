@@ -241,6 +241,25 @@ impl RuntimeManager {
         Err(Error::Config(anyhow!("selector {} not found", outbound)))
     }
 
+    /// Every plugin outbound, by tag, and where it stands: loaded, loading in
+    /// the background, or failed.
+    #[cfg(feature = "plugin")]
+    pub async fn plugin_outbound_states(
+        &self,
+    ) -> Vec<(String, app::outbound::plugin::PluginOutboundState)> {
+        self.outbound_manager.read().await.plugin_outbound_states()
+    }
+
+    /// [`Self::plugin_outbound_states`], for a thread outside the runtime.
+    #[cfg(feature = "plugin")]
+    pub fn blocking_plugin_outbound_states(
+        &self,
+    ) -> Vec<(String, app::outbound::plugin::PluginOutboundState)> {
+        self.outbound_manager
+            .blocking_read()
+            .plugin_outbound_states()
+    }
+
     /// Per-outbound traffic since start: (tag, bytes_sent, bytes_recvd).
     pub async fn get_outbound_traffic(&self) -> Vec<(String, u64, u64)> {
         self.stat_manager.read().await.outbound_traffic()
@@ -560,9 +579,10 @@ pub fn start(rt_id: RuntimeId, opts: StartOptions) -> Result<(), Error> {
     app::logger::setup_logger(&config.log)?;
     config::compat::log(&config.notes);
 
-    // Before the runtime exists, and so before any listener or TUN route does:
-    // the download runs on a runtime of its own, and whatever it fetches goes
-    // over the network as it is, not through the proxy this is about to start.
+    // Points the plugin outbounds whose plugin is cached at it. The rest are
+    // downloaded once the runtime runs, in the background, and their
+    // outbounds fail requests until then -- unless PLUGIN_STRICT asks for the
+    // download to happen here, before any listener or TUN route exists.
     #[cfg(feature = "plugin-fetch")]
     app::outbound::plugin_fetch::prepare_for_start(&mut config)?;
 

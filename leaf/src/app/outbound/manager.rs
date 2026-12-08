@@ -76,6 +76,9 @@ pub struct OutboundManager {
     standby_groups: StandbyGroups,
     #[cfg(feature = "plugin")]
     external_handlers: super::plugin::ExternalHandlers,
+    /// Every plugin outbound, and where it stands.
+    #[cfg(feature = "plugin")]
+    plugin_slots: Vec<Arc<super::plugin::PluginOutboundSlot>>,
     #[cfg(feature = "outbound-select")]
     selectors: Arc<super::Selectors>,
     default_handler: Option<String>,
@@ -96,6 +99,7 @@ impl OutboundManager {
         dns_client: SyncDnsClient,
         handlers: &mut HashMap<String, AnyOutboundHandler>,
         #[cfg(feature = "plugin")] external_handlers: &mut super::plugin::ExternalHandlers,
+        #[cfg(feature = "plugin")] plugins: &mut super::plugin::PluginOutbounds,
         default_handler: &mut Option<String>,
         abort_handles: &mut Vec<AbortHandle>,
         #[cfg(feature = "outbound-standby")] standby_groups: &mut Vec<Arc<standby::Group>>,
@@ -799,60 +803,96 @@ impl OutboundManager {
                                 Some(settings.sha256.clone())
                             },
                         };
+                        let strict = super::plugin::strict();
                         // A builtin the client has wins; `path` and `url` are
                         // for the client that does not have it. That is what
                         // lets one config serve a desktop client that loads
                         // files and a mobile one that cannot.
-                        let loaded = if !settings.builtin.is_empty()
+                        let loaded: Result<()> = if !settings.builtin.is_empty()
                             && super::plugin::is_builtin_plugin(&settings.builtin)
                         {
                             unsafe {
                                 external_handlers.new_builtin_handler(
                                     &settings.builtin,
                                     &tag,
-                                    plugin_config,
+                                    plugin_config.clone(),
                                 )
                             }
+                            .map_err(Into::into)
                         } else if !settings.path.is_empty() {
                             unsafe {
                                 external_handlers.new_handler(
                                     settings.path.clone(),
                                     &tag,
-                                    plugin_config,
+                                    plugin_config.clone(),
                                 )
                             }
+                            .map_err(Into::into)
                         } else if !settings.url.is_empty() {
-                            // With plugin-fetch the start fills the path in
-                            // before this runs, so this is a build without it.
-                            return Err(anyhow!(
-                                "outbound [{}] names its plugin by url, and this build cannot \
-                                 download plugins; rebuild with `--features leaf/plugin-fetch`, \
-                                 or give the plugin a path",
-                                &tag
-                            ));
+                            // With plugin-fetch, the start points every plugin
+                            // the cache holds at its file, so one still named
+                            // by url alone is one to download. That happens
+                            // in the background, and the outbound waits for
+                            // it.
+                            #[cfg(feature = "plugin-fetch")]
+                            if !strict {
+                                let slot = super::plugin::PluginOutboundSlot::loading(&tag);
+                                plugins.pending.push(super::plugin::PendingPlugin {
+                                    slot: slot.clone(),
+                                    name: if settings.name.is_empty() {
+                                        tag.clone()
+                                    } else {
+                                        settings.name.clone()
+                                    },
+                                    url: settings.url.clone(),
+                                    sha256: settings.sha256.trim().to_ascii_lowercase(),
+                                    size: (settings.size != 0).then_some(settings.size),
+                                    config: plugin_config.clone(),
+                                });
+                                handlers.insert(tag.clone(), pending_plugin_handler(&tag, &slot));
+                                plugins.slots.push(slot);
+                                debug!("plugin outbound [{}] will load once downloaded", &tag);
+                                continue;
+                            }
+                            Err(anyhow!(
+                                "it names its plugin by url, and this build cannot download \
+                                 plugins; rebuild with `--features leaf/plugin-fetch`, or give \
+                                 the plugin a path",
+                            ))
                         } else if !settings.builtin.is_empty() {
                             let built_in = super::plugin::builtin_plugin_names();
-                            return Err(anyhow!(
-                                "outbound [{}] uses builtin plugin [{}], which this client was \
-                                 not built with (it has: {}); give the plugin a path or a url \
-                                 to fall back on",
-                                &tag,
+                            Err(anyhow!(
+                                "it uses builtin plugin [{}], which this client was not built \
+                                 with (it has: {}); give the plugin a path or a url to fall \
+                                 back on",
                                 settings.builtin,
                                 if built_in.is_empty() {
                                     "none".to_string()
                                 } else {
                                     built_in.join(", ")
                                 }
-                            ));
+                            ))
                         } else {
                             return Err(anyhow!(
                                 "invalid [{}] outbound settings: plugin path is empty",
                                 &tag
                             ));
                         };
-                        loaded.map_err(|e| {
-                            anyhow!("failed to load plugin outbound [{}]: {}", &tag, e)
-                        })?;
+                        if let Err(e) = loaded {
+                            let e = anyhow!("failed to load plugin outbound [{}]: {:#}", &tag, e);
+                            if strict {
+                                return Err(e);
+                            }
+                            // Not the start's problem: the outbound is there,
+                            // fails every request, and a group that has
+                            // somewhere else to send them does.
+                            warn!("{}; requests to it fail until a reload or restart", e);
+                            let slot =
+                                super::plugin::PluginOutboundSlot::failed(&tag, format!("{:#}", e));
+                            handlers.insert(tag.clone(), pending_plugin_handler(&tag, &slot));
+                            plugins.slots.push(slot);
+                            continue;
+                        }
                         // A plugin exports a stream engine, a datagram engine
                         // or both, and the handler carries whichever it has:
                         // the UDP path never asks for a stream, so a UDP-only
@@ -875,6 +915,9 @@ impl OutboundManager {
                         }
                         let handler = builder.build();
                         handlers.insert(tag.clone(), handler);
+                        plugins
+                            .slots
+                            .push(super::plugin::PluginOutboundSlot::ready(&tag));
                         trace!("added handler [{}]", &tag,);
                     }
                     // Said out loud rather than skipped. Every other protocol
@@ -1009,6 +1052,8 @@ impl OutboundManager {
 
         #[cfg(feature = "plugin")]
         let mut external_handlers = super::plugin::ExternalHandlers::new();
+        #[cfg(feature = "plugin")]
+        let mut plugins = super::plugin::PluginOutbounds::default();
         let mut default_handler: Option<String> = None;
         let mut abort_handles: Vec<AbortHandle> = Vec::new();
         #[cfg(feature = "outbound-standby")]
@@ -1024,6 +1069,8 @@ impl OutboundManager {
                 &mut handlers,
                 #[cfg(feature = "plugin")]
                 &mut external_handlers,
+                #[cfg(feature = "plugin")]
+                &mut plugins,
                 &mut default_handler,
                 &mut abort_handles,
                 #[cfg(feature = "outbound-standby")]
@@ -1051,6 +1098,9 @@ impl OutboundManager {
             }
         }
 
+        #[cfg(feature = "plugin")]
+        let plugin_slots = plugins.start(dns_client.clone(), &mut abort_handles);
+
         // Abort spawned tasks inside handlers.
         for abort_handle in self.abort_handles.iter() {
             abort_handle.abort();
@@ -1061,6 +1111,7 @@ impl OutboundManager {
         #[cfg(feature = "plugin")]
         {
             self.external_handlers = external_handlers;
+            self.plugin_slots = plugin_slots;
         }
         #[cfg(feature = "outbound-select")]
         {
@@ -1080,6 +1131,8 @@ impl OutboundManager {
         let mut handlers: HashMap<String, AnyOutboundHandler> = HashMap::new();
         #[cfg(feature = "plugin")]
         let mut external_handlers = super::plugin::ExternalHandlers::new();
+        #[cfg(feature = "plugin")]
+        let mut plugins = super::plugin::PluginOutbounds::default();
         let mut default_handler: Option<String> = None;
         let mut abort_handles: Vec<AbortHandle> = Vec::new();
         #[cfg(feature = "outbound-standby")]
@@ -1093,6 +1146,8 @@ impl OutboundManager {
                 &mut handlers,
                 #[cfg(feature = "plugin")]
                 &mut external_handlers,
+                #[cfg(feature = "plugin")]
+                &mut plugins,
                 &mut default_handler,
                 &mut abort_handles,
                 #[cfg(feature = "outbound-standby")]
@@ -1120,12 +1175,17 @@ impl OutboundManager {
             }
         }
 
+        #[cfg(feature = "plugin")]
+        let plugin_slots = plugins.start(dns_client, &mut abort_handles);
+
         Ok(OutboundManager {
             handlers,
             #[cfg(feature = "outbound-standby")]
             standby_groups: Arc::new(std::sync::Mutex::new(standby_groups)),
             #[cfg(feature = "plugin")]
             external_handlers,
+            #[cfg(feature = "plugin")]
+            plugin_slots,
 
             #[cfg(feature = "outbound-select")]
             selectors: Arc::new(selectors),
@@ -1136,6 +1196,15 @@ impl OutboundManager {
 
     pub fn add(&mut self, tag: String, handler: AnyOutboundHandler) {
         self.handlers.insert(tag, handler);
+    }
+
+    /// Every plugin outbound, by tag, and where it stands.
+    #[cfg(feature = "plugin")]
+    pub fn plugin_outbound_states(&self) -> Vec<(String, super::plugin::PluginOutboundState)> {
+        self.plugin_slots
+            .iter()
+            .map(|slot| (slot.tag().to_string(), slot.state()))
+            .collect()
     }
 
     pub fn get(&self, tag: &str) -> Option<AnyOutboundHandler> {
@@ -1174,4 +1243,20 @@ impl<'a> Iterator for Handlers<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         self.inner.next()
     }
+}
+
+/// The outbound a plugin outbound gets while its plugin is not loaded: both
+/// halves over `slot`, failing until it is filled.
+#[cfg(feature = "plugin")]
+fn pending_plugin_handler(
+    tag: &str,
+    slot: &Arc<super::plugin::PluginOutboundSlot>,
+) -> AnyOutboundHandler {
+    HandlerBuilder::default()
+        .tag(tag.to_string())
+        .stream_handler(Arc::new(super::plugin::PendingStreamHandler(slot.clone())))
+        .datagram_handler(Arc::new(super::plugin::PendingDatagramHandler(
+            slot.clone(),
+        )))
+        .build()
 }

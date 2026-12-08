@@ -13,6 +13,8 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 
+use leaf::app::outbound::plugin::PluginOutboundState;
+
 use crate::net;
 use crate::paths;
 
@@ -230,8 +232,12 @@ impl Node {
     /// leaf reported.
     ///
     /// This is how loader and config-validation rejections are observed from
-    /// the outside, exactly as an operator would see them.
+    /// the outside, exactly as an operator would see them. It sets
+    /// `PLUGIN_STRICT` for this case's process, since a plugin outbound that
+    /// cannot load fails the start only then; without it, the start goes on
+    /// and the outbound reports why (see [`LeafNode::plugin_state`]).
     pub async fn start_expecting_failure(self) -> Result<String> {
+        strict_plugins();
         let name = self.name.clone();
         let config = self.internal_config()?;
         let (rt_id, failure) = self.spawn(leaf::Config::Internal(config))?;
@@ -256,9 +262,9 @@ impl Node {
     }
 
     /// [`Self::start_conf`], allowing the start `within` to begin listening,
-    /// for a start that does real work first -- downloading a plugin, which
-    /// on a debug build is a file of a hundred megabytes or more, hashed
-    /// twice before it is loaded.
+    /// for a start that does real work first -- downloading a plugin under
+    /// `PLUGIN_STRICT`, which on a debug build is a file of a hundred
+    /// megabytes or more, hashed twice before it is loaded.
     pub async fn start_conf_within(
         name: &str,
         conf: &str,
@@ -272,6 +278,7 @@ impl Node {
 
     /// The same, expecting leaf to refuse the conf; returns what it said.
     pub async fn start_conf_expecting_failure(name: &str, conf: &str) -> Result<String> {
+        strict_plugins();
         let node = Self::new(name);
         let (rt_id, failure) = node.spawn(leaf::Config::Str(conf.to_string()))?;
         match tokio::time::timeout(START_TIMEOUT, failure).await {
@@ -331,6 +338,70 @@ pub struct LeafNode {
 impl LeafNode {
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Where the plugin outbound `tag` stands now.
+    pub async fn plugin_state(&self, tag: &str) -> Result<PluginOutboundState> {
+        let manager = leaf::RUNTIME_MANAGER
+            .lock()
+            .unwrap()
+            .get(&self.rt_id)
+            .cloned()
+            .ok_or_else(|| anyhow!("node [{}] is not running", self.name))?;
+        manager
+            .plugin_outbound_states()
+            .await
+            .into_iter()
+            .find(|(t, _)| t == tag)
+            .map(|(_, state)| state)
+            .ok_or_else(|| anyhow!("node [{}] has no plugin outbound [{}]", self.name, tag))
+    }
+
+    /// Waits up to `within` for the plugin outbound `tag` to reach a state
+    /// `wanted` accepts, and returns that state.
+    pub async fn wait_for_plugin(
+        &self,
+        tag: &str,
+        within: Duration,
+        wanted: impl Fn(&PluginOutboundState) -> bool,
+    ) -> Result<PluginOutboundState> {
+        let deadline = tokio::time::Instant::now() + within;
+        loop {
+            let state = self.plugin_state(tag).await?;
+            if wanted(&state) {
+                return Ok(state);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                bail!(
+                    "node [{}]: plugin outbound [{}] is still {:?} after {:?}",
+                    self.name,
+                    tag,
+                    state,
+                    within
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Waits up to `within` for the plugin outbound `tag` to be loaded.
+    pub async fn wait_for_plugin_ready(&self, tag: &str, within: Duration) -> Result<()> {
+        self.wait_for_plugin(tag, within, |state| {
+            matches!(
+                state,
+                PluginOutboundState::Ready | PluginOutboundState::Failed(_)
+            )
+        })
+        .await
+        .and_then(|state| match state {
+            PluginOutboundState::Ready => Ok(()),
+            other => bail!(
+                "node [{}]: plugin outbound [{}] did not load: {:?}",
+                self.name,
+                tag,
+                other
+            ),
+        })
     }
 
     /// The socks inbound address, for scenarios that drive this node as a
@@ -665,4 +736,10 @@ pub mod cfg {
         }
         json!({ "protocol": "plugin", "tag": tag, "settings": settings })
     }
+}
+
+/// Makes a plugin outbound that cannot load fail the start, for the rest of
+/// this case's process -- every case has a process of its own.
+pub fn strict_plugins() {
+    std::env::set_var(leaf::app::outbound::plugin::ENV_STRICT, "1");
 }

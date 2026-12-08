@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
+use leaf::app::outbound::plugin::PluginOutboundState;
 use leaf::app::outbound::plugin_fetch::{self, FetchError, FetchEventKind, FetchOptions};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -24,7 +25,7 @@ use crate::client::Socks5;
 use crate::fixtures::Fixture;
 use crate::flow;
 use crate::net;
-use crate::node::{cfg, Node};
+use crate::node::{cfg, strict_plugins, LeafNode, Node};
 use crate::paths;
 use crate::plugin_server::{Gate, Length, PluginServer, Route};
 use crate::scenario::{boxed, Scenario, Tag};
@@ -49,19 +50,32 @@ pub fn scenarios() -> Vec<Scenario> {
         with_plugin("fetch/start-downloads-what-was-not-prefetched", || {
             boxed(start_downloads_what_was_not_prefetched())
         }),
+        with_plugin("fetch/traffic-flows-while-a-plugin-downloads", || {
+            boxed(traffic_flows_while_a_plugin_downloads())
+        }),
+        with_plugin("fetch/reload-downloads-in-the-background", || {
+            boxed(reload_downloads_in_the_background())
+        }),
         with_plugin("fetch/a-url-without-an-extension-loads", || {
             boxed(a_url_without_an_extension_loads())
         }),
-        with_plugin("fetch/reload-uses-the-cache-only", || {
+        with_plugin("fetch/strict/reload-uses-the-cache-only", || {
             boxed(reload_uses_the_cache_only())
         }),
         with_plugin("fetch/outbound-test-uses-the-cache-only", || {
             boxed(outbound_test_uses_the_cache_only())
         }),
-        plain("fetch/start-fails-when-a-download-fails", || {
+        plain("fetch/a-failing-download-does-not-hold-the-start", || {
+            boxed(a_failing_download_does_not_hold_the_start())
+        }),
+        plain(
+            "fetch/no-cache-directory-leaves-the-outbound-unavailable",
+            || boxed(no_cache_directory_leaves_the_outbound_unavailable()),
+        ),
+        plain("fetch/strict/start-fails-when-a-download-fails", || {
             boxed(start_fails_when_a_download_fails())
         }),
-        plain("fetch/start-requires-a-cache-directory", || {
+        plain("fetch/strict/start-requires-a-cache-directory", || {
             boxed(start_requires_a_cache_directory())
         }),
         plain("fetch/cache-hit-needs-no-network", || {
@@ -516,6 +530,13 @@ async fn prefetch_then_carry_traffic() -> Result<()> {
         server.requests(&path) == 1,
         "the start downloaded again instead of using the cache"
     );
+    // From the cache, the plugin loads as the outbounds are built.
+    let state = node.plugin_state("Relay").await?;
+    ensure!(
+        state == PluginOutboundState::Ready,
+        "a cached plugin should be ready as the start returns, and is {:?}",
+        state
+    );
     let mut stream = Socks5::new(node.socks_addr()?)
         .connect(origin.addr())
         .await?;
@@ -524,8 +545,9 @@ async fn prefetch_then_carry_traffic() -> Result<()> {
     node.shutdown().await
 }
 
-/// An app that skips the prefetch still starts: the start downloads what is
-/// missing itself, and then runs it.
+/// An app that skips the prefetch still starts, and at once: the plugin is
+/// downloaded in the background, and its outbound carries traffic once it is
+/// loaded.
 async fn start_downloads_what_was_not_prefetched() -> Result<()> {
     let server = PluginServer::start().await?;
     let (bytes, name) = conformance_bytes()?;
@@ -543,6 +565,7 @@ async fn start_downloads_what_was_not_prefetched() -> Result<()> {
 
     plugin_fetch::set_default_options(Some(trusting(&server, &cache)));
     let node = Node::start_conf("client", &conf, socks_port).await?;
+    node.wait_for_plugin_ready("Relay", download_wait()).await?;
     ensure!(server.requests(&path) == 1, "expected exactly one download");
     ensure_cached(&cache, &sha)?;
     let mut stream = Socks5::new(node.socks_addr()?)
@@ -572,6 +595,7 @@ async fn a_url_without_an_extension_loads() -> Result<()> {
 
     plugin_fetch::set_default_options(Some(trusting(&server, &cache)));
     let node = Node::start_conf("client", &conf, socks_port).await?;
+    node.wait_for_plugin_ready("Relay", download_wait()).await?;
     let cached = ensure_cached(&cache, &sha)?;
     let expected = format!("relay{}", std::env::consts::DLL_SUFFIX);
     ensure!(
@@ -588,10 +612,12 @@ async fn a_url_without_an_extension_loads() -> Result<()> {
     node.shutdown().await
 }
 
-/// A reload never downloads. With the plugin unchanged it goes through from
-/// the cache; with a plugin the cache has never seen it is refused, says a
-/// restart is needed, and leaves the running config as it was.
+/// Under `PLUGIN_STRICT`, a reload never downloads. With the plugin unchanged
+/// it goes through from the cache; with a plugin the cache has never seen it
+/// is refused, says a restart is needed, and leaves the running config as it
+/// was.
 async fn reload_uses_the_cache_only() -> Result<()> {
+    strict_plugins();
     let server = PluginServer::start().await?;
     let (bytes, name) = conformance_bytes()?;
     let sha = sha256(&bytes);
@@ -710,9 +736,281 @@ async fn outbound_test_uses_the_cache_only() -> Result<()> {
     Ok(())
 }
 
+/// How long a background download of the conformance fixture may take: a
+/// debug build of it is a large file, hashed as it arrives and again as it
+/// loads.
+fn download_wait() -> Duration {
+    scaled(Duration::from_secs(20))
+}
+
+/// A conf with a socks inbound, the plugin `relay` behind `Relay`, and
+/// `Direct`; connections to `direct_port` go direct, everything else through
+/// `final_outbound`, which may be a group defined in `groups`.
+fn mixed_conf(
+    socks_port: u16,
+    plugin: &str,
+    relay_to: std::net::SocketAddr,
+    direct_port: u16,
+    groups: &str,
+    final_outbound: &str,
+) -> String {
+    format!(
+        "[General]\nloglevel = trace\nsocks-interface = 127.0.0.1\nsocks-port = {}\n\n\
+         [Plugin]\n{}\n\n\
+         [Proxy]\nDirect = direct\nRelay = plugin, {}, {}, plugin=relay\n\n\
+         [Proxy Group]\n{}\n\n\
+         [Rule]\nPORT-RANGE, {}-{}, Direct\nFINAL, {}\n",
+        socks_port,
+        plugin,
+        relay_to.ip(),
+        relay_to.port(),
+        groups,
+        direct_port,
+        direct_port,
+        final_outbound
+    )
+}
+
+/// What a client sees while a plugin is still downloading: leaf is up, an
+/// outbound that is not the plugin carries traffic, a request for the plugin
+/// fails at once rather than hanging, and the moment the plugin is loaded the
+/// same outbound carries its traffic -- with no restart and no reload.
+async fn traffic_flows_while_a_plugin_downloads() -> Result<()> {
+    let server = PluginServer::start().await?;
+    let (bytes, name) = conformance_bytes()?;
+    let sha = sha256(&bytes);
+    let path = format!("/plugins/{}", name);
+    let gate = Gate::after(0);
+    server.route(&path, Route::ok(bytes.clone()).gate(gate.clone()));
+    let cache = fresh_cache("main")?;
+    let relayed = Origin::tcp_echo().await?;
+    let direct = Origin::tcp_echo().await?;
+    let socks_port = net::reserve_dual_port()?;
+    let conf = mixed_conf(
+        socks_port,
+        &plugin_line("relay", &server.url(&path), &sha, Some(bytes.len() as u64)),
+        relayed.addr(),
+        direct.addr().port(),
+        "",
+        "Relay",
+    );
+
+    plugin_fetch::set_default_options(Some(trusting(&server, &cache)));
+    let node = Node::start_conf("client", &conf, socks_port).await?;
+    wait_until("the download has started", || server.requests(&path) == 1).await?;
+    let state = node.plugin_state("Relay").await?;
+    ensure!(
+        matches!(state, PluginOutboundState::Loading { .. }),
+        "the plugin should be loading, and is {:?}",
+        state
+    );
+
+    // Not the plugin's traffic: unaffected.
+    let mut stream = Socks5::new(node.socks_addr()?)
+        .connect(direct.addr())
+        .await?;
+    flow::echo_roundtrip(&mut stream, b"direct while the plugin loads").await?;
+    drop(stream);
+
+    // The plugin's: refused, and promptly.
+    let began = Instant::now();
+    let refused = async {
+        let mut stream = Socks5::new(node.socks_addr()?)
+            .connect(relayed.addr())
+            .await?;
+        flow::echo_roundtrip(&mut stream, b"too early").await
+    };
+    let refused = tokio::time::timeout(scaled(Duration::from_secs(5)), refused).await;
+    ensure!(
+        matches!(refused, Ok(Err(_))),
+        "a request for a loading plugin should fail at once, and {}",
+        match refused {
+            Ok(Ok(())) => "went through".to_string(),
+            Err(_) => "hung".to_string(),
+            Ok(Err(_)) => unreachable!(),
+        }
+    );
+    ensure!(
+        began.elapsed() < scaled(Duration::from_secs(5)),
+        "the refusal took {:?}",
+        began.elapsed()
+    );
+
+    gate.open();
+    node.wait_for_plugin_ready("Relay", download_wait()).await?;
+    ensure_cached(&cache, &sha)?;
+    let mut stream = Socks5::new(node.socks_addr()?)
+        .connect(relayed.addr())
+        .await?;
+    flow::echo_roundtrip(&mut stream, b"through the plugin once loaded").await?;
+    drop(stream);
+    ensure!(server.requests(&path) == 1, "expected exactly one download");
+    node.shutdown().await
+}
+
+/// A download that keeps failing does not hold the start, and a failover group
+/// that lists the plugin outbound first sends its traffic to the next one. The
+/// outbound says why it is still waiting, and the download is tried again.
+async fn a_failing_download_does_not_hold_the_start() -> Result<()> {
+    let server = PluginServer::start().await?;
+    server.route("/plugins/gone.dll", Route::status(404));
+    let cache = fresh_cache("main")?;
+    let origin = Origin::tcp_echo().await?;
+    let socks_port = net::reserve_dual_port()?;
+    let conf = mixed_conf(
+        socks_port,
+        &plugin_line(
+            "relay",
+            &server.url("/plugins/gone.dll"),
+            &sha256(b"x"),
+            None,
+        ),
+        net::loopback(9),
+        // A port nothing here uses: every connection goes through the group.
+        1,
+        "Fallback = failover, Relay, Direct, health-check=false",
+        "Fallback",
+    );
+
+    plugin_fetch::set_default_options(Some(trusting(&server, &cache)));
+    let node = Node::start_conf("client", &conf, socks_port).await?;
+    let state = node
+        .wait_for_plugin("Relay", scaled(Duration::from_secs(10)), |state| {
+            matches!(
+                state,
+                PluginOutboundState::Loading {
+                    last_error: Some(_)
+                }
+            )
+        })
+        .await?;
+    let PluginOutboundState::Loading {
+        last_error: Some(reason),
+    } = &state
+    else {
+        unreachable!()
+    };
+    ensure!(
+        reason.contains("HTTP 404"),
+        "the outbound should say why it is waiting: {}",
+        reason
+    );
+
+    let mut stream = Socks5::new(node.socks_addr()?)
+        .connect(origin.addr())
+        .await?;
+    flow::echo_roundtrip(&mut stream, b"around the missing plugin").await?;
+    drop(stream);
+    ensure_nothing_in(&cache)?;
+    node.shutdown().await
+}
+
+/// With nowhere to put downloads, the outbounds that need one are unavailable,
+/// say what to set, and nothing is requested; everything else runs.
+async fn no_cache_directory_leaves_the_outbound_unavailable() -> Result<()> {
+    let server = PluginServer::start().await?;
+    plugin_fetch::set_default_options(None);
+    std::env::remove_var(plugin_fetch::ENV_CACHE_DIR);
+    let origin = Origin::tcp_echo().await?;
+    let socks_port = net::reserve_dual_port()?;
+    let conf = mixed_conf(
+        socks_port,
+        &plugin_line("relay", &server.url("/p.dll"), &sha256(b"x"), None),
+        net::loopback(9),
+        origin.addr().port(),
+        "",
+        "Relay",
+    );
+    let node = Node::start_conf("client", &conf, socks_port).await?;
+    let state = node
+        .wait_for_plugin("Relay", scaled(Duration::from_secs(10)), |state| {
+            matches!(state, PluginOutboundState::Failed(_))
+        })
+        .await?;
+    ensure!(
+        matches!(&state, PluginOutboundState::Failed(reason) if reason.contains(plugin_fetch::ENV_CACHE_DIR)),
+        "the outbound should say what to set: {:?}",
+        state
+    );
+    let mut stream = Socks5::new(node.socks_addr()?)
+        .connect(origin.addr())
+        .await?;
+    flow::echo_roundtrip(&mut stream, b"direct still works").await?;
+    drop(stream);
+    ensure!(server.total_requests() == 0, "nothing should be requested");
+    node.shutdown().await
+}
+
+/// A reload that needs a plugin the cache does not have goes through, and
+/// downloads it in the background, as a start does. This one is not a plugin
+/// at all, so the outbound ends up unavailable, saying why -- and the reload
+/// stands.
+async fn reload_downloads_in_the_background() -> Result<()> {
+    let server = PluginServer::start().await?;
+    let (bytes, name) = conformance_bytes()?;
+    let sha = sha256(&bytes);
+    let path = format!("/plugins/{}", name);
+    server.route(&path, Route::ok(bytes.clone()));
+    let other = flow::pseudo_random(4096, 7);
+    server.route("/plugins/other.dll", Route::ok(other.clone()));
+    let cache = fresh_cache("main")?;
+    let origin = Origin::tcp_echo().await?;
+
+    let outbound = |url: &str, sha: &str| {
+        json!({
+            "protocol": "plugin",
+            "tag": "relay",
+            "settings": {
+                "url": url,
+                "sha256": sha,
+                "name": "relay",
+                "host": origin.addr().ip().to_string(),
+                "port": origin.addr().port(),
+            },
+        })
+    };
+    let socks_port = net::reserve_dual_port()?;
+    let node_config = |url: &str, sha: &str| {
+        Node::new("client")
+            .inbound(cfg::socks_inbound("socks-in", socks_port))
+            .outbound(outbound(url, sha))
+    };
+
+    plugin_fetch::set_default_options(Some(trusting(&server, &cache)));
+    let node: LeafNode = node_config(&server.url(&path), &sha)
+        .start_reloadable()
+        .await?;
+    node.wait_for_plugin_ready("relay", download_wait()).await?;
+
+    node.reload_to(&node_config(
+        &server.url("/plugins/other.dll"),
+        &sha256(&other),
+    ))
+    .await
+    .map_err(|e| anyhow!("a reload that needs a download should go through: {:#}", e))?;
+    let state = node
+        .wait_for_plugin("relay", download_wait(), |state| {
+            matches!(state, PluginOutboundState::Failed(_))
+        })
+        .await?;
+    ensure!(
+        matches!(&state, PluginOutboundState::Failed(reason) if reason.contains("failed to load plugin outbound [relay]")),
+        "the outbound should say it could not load: {:?}",
+        state
+    );
+    ensure!(
+        server.requests("/plugins/other.dll") == 1,
+        "the reload should have downloaded the new plugin once"
+    );
+    ensure_cached(&cache, &sha256(&other))?;
+    node.shutdown().await
+}
+
 // ---------------------------------------------------------------------------
 // Starts that cannot get their plugins.
 
+/// Under `PLUGIN_STRICT` (which [`Node::start_conf_expecting_failure`] sets),
+/// the start downloads first, and a download that fails fails it.
 async fn start_fails_when_a_download_fails() -> Result<()> {
     let server = PluginServer::start().await?;
     server.route("/plugins/gone.dll", Route::status(404));
@@ -738,6 +1036,7 @@ async fn start_fails_when_a_download_fails() -> Result<()> {
 }
 
 /// There is no default cache: where code may be loaded from is the app's call.
+/// Under `PLUGIN_STRICT` a start that needs one and has none fails.
 async fn start_requires_a_cache_directory() -> Result<()> {
     let server = PluginServer::start().await?;
     plugin_fetch::set_default_options(None);
