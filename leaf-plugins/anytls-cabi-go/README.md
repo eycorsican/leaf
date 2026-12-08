@@ -19,8 +19,9 @@ adapter between it and the ABI, and is small on purpose:
 
 | File | What it does |
 | --- | --- |
-| `main.go` | Parses `args`, keeps one library client per outbound, opens one AnyTLS stream per engine instance |
-| `tls.go` | The TLS client: Go's own, or a uTLS ClientHello when `fingerprint` is set |
+| `plugin/plugin.go` | Parses `args`, keeps one library client per outbound, opens one AnyTLS stream per engine instance |
+| `plugin/tls.go` | The TLS client: Go's own, or a uTLS ClientHello when `fingerprint` is set |
+| `main.go` | Registers the plugin for the c-shared build; a bundle (`../go-bundle`) links `plugin` in instead |
 
 Everything blocking runs inside `leafabi.ConnEngine`, which gives the library
 the `net.Conn` it expects and gives the host an engine that never blocks.

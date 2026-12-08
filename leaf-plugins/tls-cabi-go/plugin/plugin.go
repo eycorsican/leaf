@@ -1,4 +1,4 @@
-// Command tls-cabi-go is a TLS transport plugin for the leaf C ABI, built as a
+// Package plugin is a TLS transport plugin for the leaf C ABI, built as a
 // Go c-shared library on top of the leaf-abi-go SDK. It is the reference for
 // what a transport plugin written in Go looks like, and the counterpart of the
 // Rust tls-cabi-rs plugin.
@@ -30,7 +30,7 @@
 // Building this as a c-shared library pins the host thread that loads it: the
 // Go runtime's thread-exit hook does not return, which is why the ABI warns
 // that only long-lived executor threads may call into such a plugin.
-package main
+package plugin
 
 import (
 	"crypto/tls"
@@ -44,10 +44,10 @@ import (
 	leafabi "leaf-plugins/leaf-abi-go"
 )
 
-func main() {}
-
-func init() {
-	leafabi.Register(leafabi.Plugin{
+// Plugin is what this plugin registers: its c-shared build passes it to
+// leafabi.Register, and a bundle to leafabi.RegisterBundle.
+func Plugin() leafabi.Plugin {
+	return leafabi.Plugin{
 		Name:      "leaf-tls-cabi-go-plugin",
 		Version:   "0.2.0",
 		LogTarget: "leaf.plugin.tls.go",
@@ -55,7 +55,7 @@ func init() {
 			ConnectType: leafabi.ConnectNext,
 			New:         newEngine,
 		},
-	})
+	}
 }
 
 type pluginArgs struct {

@@ -1,4 +1,4 @@
-// Command trojan-cabi-go is a Trojan protocol plugin for the leaf C ABI, built
+// Package plugin is a Trojan protocol plugin for the leaf C ABI, built
 // as a Go c-shared library on top of the leaf-abi-go SDK.
 //
 // It exports both engines. The stream engine uses leafabi.ConnectProxyTCP and
@@ -18,7 +18,7 @@
 // so unlike the TLS plugin they need no goroutines of their own and never
 // report leafabi.StateBlocked. That is also why they implement
 // leafabi.StreamEngine directly instead of going through leafabi.ConnEngine.
-package main
+package plugin
 
 import (
 	"bytes"
@@ -41,10 +41,10 @@ const (
 	maxDatagramPayload = 65535
 )
 
-func main() {}
-
-func init() {
-	leafabi.Register(leafabi.Plugin{
+// Plugin is what this plugin registers: its c-shared build passes it to
+// leafabi.Register, and a bundle to leafabi.RegisterBundle.
+func Plugin() leafabi.Plugin {
+	return leafabi.Plugin{
 		Name:      "leaf-trojan-cabi-go-plugin",
 		Version:   "0.2.0",
 		LogTarget: "leaf.plugin.trojan.go",
@@ -56,7 +56,7 @@ func init() {
 			TransportType: leafabi.TransportReliable,
 			New:           newDatagramEngine,
 		},
-	})
+	}
 }
 
 type pluginArgs struct {

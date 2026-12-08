@@ -1,4 +1,4 @@
-// Command shadowtls-cabi-go is a ShadowTLS v3 client plugin for the leaf C ABI.
+// Package plugin is a ShadowTLS v3 client plugin for the leaf C ABI.
 //
 // It does not implement ShadowTLS. The protocol -- the HMAC in the ClientHello
 // session ID, reading the ServerRandom, telling the shadow server from the
@@ -33,7 +33,7 @@
 // cannot tell a ShadowTLS server from a box in the middle. strict, on unless
 // it is set to false, refuses a handshake that was not TLS 1.3, which is what
 // protocol version 3 depends on to detect a hijacked connection.
-package main
+package plugin
 
 import (
 	"context"
@@ -50,10 +50,10 @@ import (
 	leafabi "leaf-plugins/leaf-abi-go"
 )
 
-func main() {}
-
-func init() {
-	leafabi.Register(leafabi.Plugin{
+// Plugin is what this plugin registers: its c-shared build passes it to
+// leafabi.Register, and a bundle to leafabi.RegisterBundle.
+func Plugin() leafabi.Plugin {
+	return leafabi.Plugin{
 		Name:      "leaf-shadowtls-cabi-go-plugin",
 		Version:   "0.1.0",
 		LogTarget: "leaf.plugin.shadowtls",
@@ -61,7 +61,7 @@ func init() {
 			ConnectType: leafabi.ConnectNext,
 			New:         newEngine,
 		},
-	})
+	}
 }
 
 type pluginArgs struct {
