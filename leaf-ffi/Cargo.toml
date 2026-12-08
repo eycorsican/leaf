@@ -39,6 +39,10 @@ auto-reload = ["leaf/auto-reload"]
 plugin = ["leaf/plugin"]
 # Adds downloading plugins by url to the start, and leaf_prefetch_plugins.
 plugin-fetch = ["plugin", "leaf/plugin-fetch"]
+# FOR DEVELOPMENT ONLY: PLUGIN_FETCH_INSECURE=1 then turns off certificate
+# verification for plugin downloads, for a local server with a self-signed
+# certificate. Never enable it in a build that ships.
+plugin-fetch-insecure = ["plugin-fetch", "leaf/plugin-fetch-insecure"]
 
 # Plugins linked into the library, for platforms that will not load one from
 # a file. Each registers itself as a builtin under the name in the comment,

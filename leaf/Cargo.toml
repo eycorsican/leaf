@@ -165,6 +165,11 @@ plugin = ["async-ffi", "libloading", "leaf-plugin-abi", "sha2", "hex"]
 # Downloads the plugins a config names by url, into a cache keyed by digest,
 # before the outbounds are built. Needs rustls for the https client.
 plugin-fetch = ["plugin", "rustls-tls", "url", "hyper", "hyper-util", "http-body-util", "http", "tokio/fs", "tokio/macros"]
+# FOR DEVELOPMENT ONLY. Lets PLUGIN_FETCH_INSECURE=1 (or FetchOptions::insecure)
+# turn off certificate verification for plugin downloads, so that a local
+# server with a self-signed certificate can be used while developing an app.
+# The sha256 pin still applies. Never enable it in a build that ships.
+plugin-fetch-insecure = ["plugin-fetch"]
 api = ["axum"]
 auto-reload = ["notify"]
 ctrlc = ["tokio/signal"]

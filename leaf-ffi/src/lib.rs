@@ -205,7 +205,9 @@ pub type LeafFetchCallback =
 ///
 /// The cache directory comes from the `PLUGIN_CACHE_DIR` environment variable,
 /// read when this is called. It must be a directory only this app can write
-/// to; there is no default.
+/// to; there is no default. In a build with the `plugin-fetch-insecure`
+/// feature, for development only, `PLUGIN_FETCH_INSECURE=1` accepts any server
+/// certificate.
 ///
 /// Blocks until every plugin is in the cache, has failed, or the callback
 /// cancelled. Each plugin first gets a QUEUED or CACHED event, all of them

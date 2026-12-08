@@ -65,6 +65,11 @@ pub const ENV_CACHE_DIR: &str = "PLUGIN_CACHE_DIR";
 /// How long, in seconds, the download a start falls back to may take.
 pub const ENV_TIMEOUT: &str = "PLUGIN_FETCH_TIMEOUT";
 
+/// `1` or `true` turns off certificate verification for plugin downloads, in a
+/// build with the `plugin-fetch-insecure` feature, and is ignored in any other.
+/// For developing against a local server with a self-signed certificate.
+pub const ENV_INSECURE: &str = "PLUGIN_FETCH_INSECURE";
+
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub const DEFAULT_MAX_CONCURRENT: usize = 4;
@@ -93,6 +98,11 @@ pub struct FetchOptions {
     /// Trusted in addition to the public roots. Not reachable from a config
     /// file or the C API: it exists for a test that serves plugins itself.
     pub extra_roots: Vec<CertificateDer<'static>>,
+    /// Accept any server certificate. Development only, and only in a build
+    /// with the `plugin-fetch-insecure` feature: the download is then as safe
+    /// as its sha256 pin, and no safer. https is still required.
+    #[cfg(feature = "plugin-fetch-insecure")]
+    pub insecure: bool,
 }
 
 impl FetchOptions {
@@ -102,6 +112,8 @@ impl FetchOptions {
             timeout: Some(DEFAULT_TIMEOUT),
             max_concurrent: DEFAULT_MAX_CONCURRENT,
             extra_roots: Vec::new(),
+            #[cfg(feature = "plugin-fetch-insecure")]
+            insecure: false,
         }
     }
 
@@ -125,6 +137,12 @@ impl FetchOptions {
                 .parse()
                 .map_err(|_| anyhow!("{} [{}] is not a number of seconds", ENV_TIMEOUT, secs))?;
             options.timeout = Some(Duration::from_secs(secs));
+        }
+        #[cfg(feature = "plugin-fetch-insecure")]
+        {
+            options.insecure = std::env::var(ENV_INSECURE)
+                .map(|v| matches!(v.trim(), "1" | "true"))
+                .unwrap_or(false);
         }
         Ok(options)
     }
@@ -615,7 +633,7 @@ async fn run(
         return Ok(());
     }
 
-    let tls = Arc::new(client_config(&options.extra_roots).map_err(FetchError::Config)?);
+    let tls = Arc::new(client_config(options).map_err(FetchError::Config)?);
     let (tx, mut rx) = mpsc::unbounded_channel();
     let permits = Arc::new(Semaphore::new(options.max_concurrent.max(1)));
     let mut tasks = tokio::task::JoinSet::new();
@@ -783,25 +801,109 @@ fn is_cached(job: &Job) -> bool {
     }
 }
 
-fn client_config(extra_roots: &[CertificateDer<'static>]) -> anyhow::Result<ClientConfig> {
+fn client_config(options: &FetchOptions) -> anyhow::Result<ClientConfig> {
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    for root in extra_roots {
+    for root in &options.extra_roots {
         roots
             .add(root.clone())
             .map_err(|e| anyhow!("adding a trusted root: {}", e))?;
     }
     #[cfg(feature = "rustls-tls-aws-lc")]
-    let provider = rustls::crypto::aws_lc_rs::default_provider().into();
+    let provider: Arc<rustls::crypto::CryptoProvider> =
+        rustls::crypto::aws_lc_rs::default_provider().into();
     #[cfg(not(feature = "rustls-tls-aws-lc"))]
-    let provider = rustls::crypto::ring::default_provider().into();
-    let mut config = ClientConfig::builder_with_provider(provider)
+    let provider: Arc<rustls::crypto::CryptoProvider> =
+        rustls::crypto::ring::default_provider().into();
+    let builder = ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
-        .map_err(|e| anyhow!("building the TLS client: {}", e))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        .map_err(|e| anyhow!("building the TLS client: {}", e))?;
+    #[cfg(feature = "plugin-fetch-insecure")]
+    let mut config = if options.insecure {
+        warn!(
+            "plugin downloads accept any certificate ({}); this build is for development \
+             only, and a download is only as safe as its sha256 pin",
+            ENV_INSECURE
+        );
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(insecure::AcceptAnyCertificate(provider)))
+            .with_no_client_auth()
+    } else {
+        builder.with_root_certificates(roots).with_no_client_auth()
+    };
+    #[cfg(not(feature = "plugin-fetch-insecure"))]
+    let mut config = {
+        let _ = provider;
+        builder.with_root_certificates(roots).with_no_client_auth()
+    };
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(config)
+}
+
+/// The verifier `plugin-fetch-insecure` puts in place of the real one. The
+/// handshake's signatures are still checked, so the connection is to whoever
+/// holds the key for the certificate it was shown -- only who that is goes
+/// unchecked.
+#[cfg(feature = "plugin-fetch-insecure")]
+mod insecure {
+    use std::sync::Arc;
+
+    use tokio_rustls::rustls::{
+        self,
+        client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+        crypto::CryptoProvider,
+        pki_types::{CertificateDer, ServerName, UnixTime},
+        DigitallySignedStruct, SignatureScheme,
+    };
+
+    #[derive(Debug)]
+    pub(super) struct AcceptAnyCertificate(pub(super) Arc<CryptoProvider>);
+
+    impl ServerCertVerifier for AcceptAnyCertificate {
+        fn verify_server_cert(
+            &self,
+            _end_entity: &CertificateDer<'_>,
+            _intermediates: &[CertificateDer<'_>],
+            _server_name: &ServerName<'_>,
+            _ocsp_response: &[u8],
+            _now: UnixTime,
+        ) -> Result<ServerCertVerified, rustls::Error> {
+            Ok(ServerCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls12_signature(
+                message,
+                cert,
+                dss,
+                &self.0.signature_verification_algorithms,
+            )
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            rustls::crypto::verify_tls13_signature(
+                message,
+                cert,
+                dss,
+                &self.0.signature_verification_algorithms,
+            )
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            self.0.signature_verification_algorithms.supported_schemes()
+        }
+    }
 }
 
 /// A download in progress, removed when dropped unless it was put in place --
@@ -1249,6 +1351,99 @@ mod tests {
             began.elapsed()
         );
         drop(listener);
+    }
+
+    /// A one-file https server on a self-signed certificate, which no build
+    /// trusts, answering every request with `body` until the process ends.
+    #[cfg(feature = "plugin-fetch-insecure")]
+    fn self_signed_server(body: &'static [u8]) -> u16 {
+        use std::io::{Read, Write};
+        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
+        let chain = vec![cert.cert.der().clone()];
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            cert.key_pair.serialize_der().into(),
+        );
+        #[cfg(feature = "rustls-tls-aws-lc")]
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        #[cfg(not(feature = "rustls-tls-aws-lc"))]
+        let provider = rustls::crypto::ring::default_provider();
+        let config = Arc::new(
+            rustls::ServerConfig::builder_with_provider(provider.into())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(chain, key)
+                .unwrap(),
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let config = config.clone();
+                std::thread::spawn(move || {
+                    let conn = rustls::ServerConnection::new(config).unwrap();
+                    let mut tls = rustls::StreamOwned::new(conn, stream);
+                    let mut request = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match tls.read(&mut buf) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => request.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = tls.write_all(head.as_bytes());
+                    let _ = tls.write_all(body);
+                    let _ = tls.flush();
+                    tls.conn.send_close_notify();
+                    let _ = tls.flush();
+                });
+            }
+        });
+        port
+    }
+
+    /// A self-signed server is refused, as it is in every build, until the
+    /// development build is told to accept any certificate; the sha256 pin
+    /// still decides what goes into the cache.
+    #[cfg(feature = "plugin-fetch-insecure")]
+    #[test]
+    fn insecure_accepts_a_self_signed_server_and_still_checks_the_digest() {
+        const BODY: &[u8] = b"a plugin from a server with a certificate of its own";
+        let port = self_signed_server(BODY);
+        let good = config(
+            &format!(
+                "p = url=https://127.0.0.1:{port}/p.dll, sha256={}",
+                sha256_hex(BODY)
+            ),
+            "P = plugin, plugin=p",
+        );
+
+        let dir = scratch("insecure-strict");
+        let strict = FetchOptions::new(&dir);
+        let result = prefetch(&good, &strict, &mut |_| true);
+        assert!(matches!(result, Err(FetchError::Failed(_))), "{:?}", result);
+
+        let dir = scratch("insecure");
+        let mut insecure = FetchOptions::new(&dir);
+        insecure.insecure = true;
+        prefetch(&good, &insecure, &mut |_| true).unwrap();
+        assert_eq!(
+            std::fs::read(dir.join(sha256_hex(BODY)).join("p.dll")).unwrap(),
+            BODY
+        );
+
+        let wrong = config(
+            &format!("p = url=https://127.0.0.1:{port}/p.dll, sha256={SHA}"),
+            "P = plugin, plugin=p",
+        );
+        let dir = scratch("insecure-wrong");
+        let result = prefetch(&wrong, &insecure, &mut |_| true);
+        assert!(matches!(result, Err(FetchError::Failed(_))), "{:?}", result);
+        assert!(!dir.join(SHA).exists());
     }
 
     #[test]
