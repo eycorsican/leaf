@@ -1,0 +1,3 @@
+[submodule "leaf-plugin-apps"]
+	path = leaf-plugin-apps
+	url = https://github.com/eycorsican/leaf-plugin-apps.git
