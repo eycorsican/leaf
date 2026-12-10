@@ -204,6 +204,15 @@ lazy_static! {
         get_env_var_or("TCP_DOWNLINK_TIMEOUT", 10)
     };
 
+    /// Whether an outbound that sends a request header -- shadowsocks,
+    /// trojan -- waits briefly for the application's first bytes so that the
+    /// two go out together. Off sends the header at once: a server that
+    /// speaks first is answered 10 ms sooner, and the header goes out as a
+    /// packet of its own.
+    pub static ref TCP_FIRST_PAYLOAD_WAIT: bool = {
+        get_env_bool("TCP_FIRST_PAYLOAD_WAIT", true)
+    };
+
     /// Whether to abort inbound TCP connections instead of closing them
     /// gracefully.
     ///

@@ -777,6 +777,9 @@ pub type AnyInboundTransport = InboundTransport<AnyStream, AnyInboundDatagram>;
 
 /// Peeks data from the local side of a stream.
 pub async fn peek_tcp_one_off(lhs: Option<&mut AnyStream>) -> Vec<u8> {
+    if !*option::TCP_FIRST_PAYLOAD_WAIT {
+        return Vec::new();
+    }
     if let Some(lhs) = lhs {
         let mut read_buf = Vec::with_capacity(2 * 1024);
         match timeout(Duration::from_millis(10), lhs.read_buf(&mut read_buf)).await {
