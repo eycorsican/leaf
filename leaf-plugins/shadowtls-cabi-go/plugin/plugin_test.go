@@ -701,3 +701,29 @@ func extensionSet(t *testing.T, hello []byte) string {
 	sort.Strings(names)
 	return strings.Join(names, " ")
 }
+
+// trickle hands out what arrives a few bytes at a time, so that records reach
+// the engine in pieces. The library cannot resume a record, and answers one it
+// could not finish with an alert, so the engine must not let it start.
+type trickle struct {
+	net.Conn
+	reads int
+}
+
+func (c *trickle) Read(p []byte) (int, error) {
+	c.reads++
+	return c.Conn.Read(p[:min(len(p), 1+c.reads*7%23)])
+}
+
+func TestRecordsArrivingInPieces(t *testing.T) {
+	args, password := argsFor(t, nil)
+	s := startShadowServer(t, password, startSite(t, siteOptions{}), true)
+	wire, err := net.Dial("tcp", s.addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := dialOver(t, &trickle{Conn: wire}, args)
+	for size := 1; size < 60_000; size *= 3 {
+		echo(t, c, bytes.Repeat([]byte{byte(size)}, size))
+	}
+}

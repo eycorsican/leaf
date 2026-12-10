@@ -941,6 +941,198 @@ func testServerTLSConfig(t *testing.T) *tls.Config {
 	}
 }
 
+func newInlineEngine(t *testing.T, max int, wrap func(net.Conn) (net.Conn, error)) *ConnEngine {
+	t.Helper()
+	engine, err := NewConnEngine(ConnEngineConfig{Wrap: wrap, InlineWriteMax: max})
+	if err != nil {
+		t.Fatalf("NewConnEngine failed: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for !engine.PollState().Has(StateEstablished) {
+		if time.Now().After(deadline) {
+			t.Fatal("the engine never became established")
+		}
+		time.Sleep(drivePeriod)
+	}
+	return engine
+}
+
+func pushAll(t *testing.T, engine *ConnEngine, data string) {
+	t.Helper()
+	n, err := engine.Push(SideApp, []byte(data))
+	if err != nil || n != len(data) {
+		t.Fatalf("push(app, %q) = %d, %v; want all of it taken", data, n, err)
+	}
+}
+
+// pullNetUntil pulls network output until n bytes have arrived.
+func pullNetUntil(t *testing.T, engine *ConnEngine, n int) string {
+	t.Helper()
+	var got []byte
+	out := make([]byte, 1024)
+	deadline := time.Now().Add(2 * time.Second)
+	for len(got) < n {
+		taken, err := engine.Pull(SideNet, out)
+		if err != nil {
+			t.Fatalf("pull(net) failed: %v", err)
+		}
+		got = append(got, out[:taken]...)
+		if time.Now().After(deadline) {
+			t.Fatalf("only %q came out, want %d bytes", got, n)
+		}
+		if taken == 0 {
+			time.Sleep(drivePeriod)
+		}
+	}
+	return string(got)
+}
+
+// The point of an inline write: the output is there when Push returns, with no
+// goroutine to wait for.
+func TestConnEngineInlineWriteIsDoneWhenPushReturns(t *testing.T) {
+	engine := newInlineEngine(t, 16, identityWrap)
+	defer engine.Destroy()
+	for range 1000 {
+		pushAll(t, engine, "hello")
+		out := make([]byte, 16)
+		if n, err := engine.Pull(SideNet, out); err != nil || string(out[:n]) != "hello" {
+			t.Fatalf("pull(net) right after push = %q, %v", out[:n], err)
+		}
+	}
+}
+
+// Input over the limit goes to the write loop, and what follows queues behind
+// it however small it is: neither overtakes, and neither holds up Push.
+func TestConnEngineInlineWriteDoesNotOvertakeTheWriteLoop(t *testing.T) {
+	release := make(chan struct{})
+	engine := newInlineEngine(t, 4, func(inner net.Conn) (net.Conn, error) {
+		return &stallingConn{Conn: inner, release: release}, nil
+	})
+	defer engine.Destroy()
+	var once sync.Once
+	unstall := func() { once.Do(func() { close(release) }) }
+	defer unstall()
+
+	pushAll(t, engine, "large-")
+	// Wait for the loop to take it, so that appIn is empty and only `writing`
+	// says there is something ahead.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		engine.mu.Lock()
+		taken := engine.writing && engine.appIn.Len() == 0
+		engine.mu.Unlock()
+		if taken {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the write loop never took the input")
+		}
+		time.Sleep(drivePeriod)
+	}
+	pushAll(t, engine, "ab")
+	pushAll(t, engine, "cd")
+	unstall()
+	if got := pullNetUntil(t, engine, 10); got != "large-abcd" {
+		t.Fatalf("network output = %q, want %q", got, "large-abcd")
+	}
+}
+
+// writeFuncConn replaces a conn's Write.
+type writeFuncConn struct {
+	net.Conn
+	write func(inner net.Conn, p []byte) (int, error)
+}
+
+func (c *writeFuncConn) Write(p []byte) (int, error) { return c.write(c.Conn, p) }
+
+func TestConnEngineInlineWriteFailureIsFatal(t *testing.T) {
+	engine := newInlineEngine(t, 16, func(inner net.Conn) (net.Conn, error) {
+		return &writeFuncConn{inner, func(net.Conn, []byte) (int, error) {
+			return 0, io.ErrClosedPipe
+		}}, nil
+	})
+	defer engine.Destroy()
+	pushAll(t, engine, "hello")
+	if flags := engine.PollState(); !flags.Has(StateFatal) {
+		t.Fatalf("state = %#x after a failed write, want StateFatal", uint32(flags))
+	}
+}
+
+// A conn that takes less than it was given keeps its place: the rest goes out
+// through the write loop, ahead of whatever is pushed next.
+func TestConnEngineInlineShortWriteKeepsTheRest(t *testing.T) {
+	engine := newInlineEngine(t, 16, func(inner net.Conn) (net.Conn, error) {
+		return &writeFuncConn{inner, func(inner net.Conn, p []byte) (int, error) {
+			return inner.Write(p[:min(len(p), 2)])
+		}}, nil
+	})
+	defer engine.Destroy()
+	pushAll(t, engine, "hello")
+	pushAll(t, engine, "world")
+	if got := pullNetUntil(t, engine, 10); got != "helloworld" {
+		t.Fatalf("network output = %q, want %q", got, "helloworld")
+	}
+}
+
+// The export layer turns a panic into an error and the host then destroys the
+// instance, which needs the lock to have been left as it was found.
+func TestConnEngineInlineWritePanicLeavesTheEngineUsable(t *testing.T) {
+	engine := newInlineEngine(t, 16, func(inner net.Conn) (net.Conn, error) {
+		return &writeFuncConn{inner, func(net.Conn, []byte) (int, error) { panic("boom") }}, nil
+	})
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Error("the panic did not reach the caller")
+			}
+		}()
+		_, _ = engine.Push(SideApp, []byte("hello"))
+	}()
+	engine.PollState()
+	engine.Destroy()
+}
+
+// Writes on both sides of the limit, mixed, over a real TLS session with the
+// echo coming back at the same time: the bytes arrive in order and nothing
+// waits for ever.
+func TestConnEngineInlineWritesMixWithQueuedOnes(t *testing.T) {
+	client, server := tcpPair(t)
+	defer server.Close()
+	go func() {
+		conn := tls.Server(server, testServerTLSConfig(t))
+		_, _ = io.Copy(conn, conn)
+	}()
+	engine, err := NewConnEngine(ConnEngineConfig{
+		Wrap: func(inner net.Conn) (net.Conn, error) {
+			return tls.Client(inner, &tls.Config{InsecureSkipVerify: true}), nil
+		},
+		InlineWriteMax: 1024,
+	})
+	if err != nil {
+		t.Fatalf("NewConnEngine failed: %v", err)
+	}
+	d := newDriver(engine, client)
+	defer engine.Destroy()
+	defer d.stop()
+
+	var sent []byte
+	for i := range 600 {
+		size := 1 + (i*37)%1024
+		if i%5 == 0 {
+			size += 1024
+		}
+		chunk := make([]byte, size)
+		for j := range chunk {
+			chunk[j] = byte(len(sent) + j + i)
+		}
+		d.writeApp(t, chunk)
+		sent = append(sent, chunk...)
+	}
+	if got := d.readApp(t, len(sent)); !bytes.Equal(got, sent) {
+		t.Fatal("the echo came back altered")
+	}
+}
+
 // --- one stream after another ----------------------------------------------
 
 // lineSession is the least a reusable connection can be: streams of lines, one
@@ -999,6 +1191,7 @@ func newLineEngine(t *testing.T) *ConnEngine {
 			Next:    func(CreateArgs) (net.Conn, error) { return session.open(), nil },
 			Release: func() { _ = session.inner.Close() },
 		},
+		InlineWriteMax: 1024,
 	})
 	if err != nil {
 		t.Fatalf("NewConnEngine failed: %v", err)
@@ -1099,34 +1292,4 @@ func TestConnEngineReopenIsRefusedUnlessReusable(t *testing.T) {
 	if err := engine.Reopen(CreateArgs{}); err == nil {
 		t.Fatal("reopened on a connection that is gone")
 	}
-}
-
-func pushAll(t *testing.T, engine *ConnEngine, data string) {
-	t.Helper()
-	n, err := engine.Push(SideApp, []byte(data))
-	if err != nil || n != len(data) {
-		t.Fatalf("push(app, %q) = %d, %v; want all of it taken", data, n, err)
-	}
-}
-
-// pullNetUntil pulls network output until n bytes have arrived.
-func pullNetUntil(t *testing.T, engine *ConnEngine, n int) string {
-	t.Helper()
-	var got []byte
-	out := make([]byte, 1024)
-	deadline := time.Now().Add(2 * time.Second)
-	for len(got) < n {
-		taken, err := engine.Pull(SideNet, out)
-		if err != nil {
-			t.Fatalf("pull(net) failed: %v", err)
-		}
-		got = append(got, out[:taken]...)
-		if time.Now().After(deadline) {
-			t.Fatalf("only %q came out, want %d bytes", got, n)
-		}
-		if taken == 0 {
-			time.Sleep(drivePeriod)
-		}
-	}
-	return string(got)
 }

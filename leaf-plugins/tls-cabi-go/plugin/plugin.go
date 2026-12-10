@@ -86,6 +86,12 @@ func newEngine(args leafabi.CreateArgs) (leafabi.StreamEngine, error) {
 		// these are the sizes that make one pull carry one record.
 		AppOutputSize: 16 * 1024,
 		NetOutputSize: 18 * 1024,
+		// Write waits for nothing once the handshake is done: crypto/tls
+		// refuses renegotiation unless the config asks for it.
+		InlineWriteMax: 64 * 1024,
+		// Nor does Read lose anything to a timeout: crypto/tls keeps a record
+		// that is not all there yet for the next call.
+		InlineRead: &leafabi.InlineRead{},
 	})
 }
 

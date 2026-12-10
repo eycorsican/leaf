@@ -73,6 +73,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::ffi::{c_char, c_void, CStr, OsStr};
 use std::fmt;
 use std::io;
+use std::mem::MaybeUninit;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -990,41 +991,96 @@ impl EngineStream {
         (size, batch)
     }
 
+    /// Has the engine write up to `output.len()` bytes of one side's output,
+    /// and returns how many it wrote.
+    fn pull_into(
+        &mut self,
+        side: u32,
+        label: &str,
+        output: &mut [MaybeUninit<u8>],
+    ) -> io::Result<usize> {
+        let mut produced = 0usize;
+        let rc = unsafe {
+            (self.engine.pull.expect("validated stream engine pull"))(
+                self.instance,
+                side,
+                output.as_mut_ptr() as *mut u8,
+                output.len(),
+                &mut produced,
+            )
+        };
+        if rc != 0 {
+            return Err(self.stream_error(label, rc));
+        }
+        if produced > output.len() {
+            return Err(io::Error::other(format!(
+                "stream engine {} produced {} bytes into a {} byte buffer",
+                label,
+                produced,
+                output.len()
+            )));
+        }
+        Ok(produced)
+    }
+
     fn drain_output(&mut self, side: u32, label: &str) -> io::Result<BytesMut> {
         let (chunk_size, batch_size) = self.stream_output_hints(side);
         let mut output = BytesMut::with_capacity(chunk_size.saturating_mul(batch_size));
         for _ in 0..batch_size {
-            let mut chunk = vec![0u8; chunk_size];
-            let mut produced = 0usize;
-            let rc = unsafe {
-                (self.engine.pull.expect("validated stream engine pull"))(
-                    self.instance,
-                    side,
-                    chunk.as_mut_ptr(),
-                    chunk.len(),
-                    &mut produced,
-                )
-            };
-            if rc != 0 {
-                return Err(self.stream_error(label, rc));
-            }
-            if produced > chunk.len() {
-                return Err(io::Error::other(format!(
-                    "stream engine {} produced {} bytes into a {} byte buffer",
-                    label,
-                    produced,
-                    chunk.len()
-                )));
-            }
+            // The engine writes straight into the output's spare capacity:
+            // no scratch buffer to allocate and zero on every pull, and no
+            // copy out of it afterwards.
+            output.reserve(chunk_size);
+            let spare = &mut output.spare_capacity_mut()[..chunk_size];
+            let produced = self.pull_into(side, label, spare)?;
             if produced == 0 {
                 break;
             }
-            output.extend_from_slice(&chunk[..produced]);
-            if produced < chunk.len() {
+            // Safety: the engine reported writing `produced` bytes, no more
+            // than the `chunk_size` reserved above, starting at the first
+            // spare byte.
+            unsafe { output.set_len(output.len() + produced) };
+            if produced < chunk_size {
                 break;
             }
         }
         Ok(output)
+    }
+
+    /// Has the engine write decoded bytes straight into the reader's buffer,
+    /// returning how many. `None` when that buffer is smaller than what the
+    /// engine asks for; [`Self::drain_app_output`] is for then. Only while
+    /// `read_decoded` is empty, whose bytes come first.
+    fn pull_app_output_into(&mut self, buf: &mut ReadBuf<'_>) -> io::Result<Option<usize>> {
+        debug_assert!(self.read_decoded.is_empty());
+        let (chunk_size, batch_size) = self.stream_output_hints(STREAM_SIDE_APP);
+        if buf.remaining() < chunk_size {
+            return Ok(None);
+        }
+        let mut total = 0;
+        for _ in 0..batch_size {
+            if buf.remaining() < chunk_size {
+                break;
+            }
+            // Safety: the engine only writes to it.
+            let unfilled = unsafe { buf.unfilled_mut() };
+            let produced = match self.pull_into(STREAM_SIDE_APP, "pull(app)", unfilled) {
+                Ok(produced) => produced,
+                // What is in the buffer already is the reader's. The engine
+                // reports the failure again on the next poll.
+                Err(_) if total > 0 => break,
+                Err(err) => return Err(err),
+            };
+            // Safety: the engine reported writing this many bytes from the
+            // start of the unfilled part, no more than there was room for.
+            unsafe { buf.assume_init(produced) };
+            buf.advance(produced);
+            total += produced;
+            if produced < chunk_size {
+                break;
+            }
+        }
+        Ok(Some(total))
     }
 
     fn pull_app_output(&mut self) -> io::Result<BytesMut> {
@@ -1105,7 +1161,7 @@ impl EngineStream {
                 return Poll::Ready(Ok(moved));
             }
             budget = budget.saturating_sub(produced.len());
-            self.write_pending.extend_from_slice(&produced);
+            append_or_take(&mut self.write_pending, produced);
             moved = true;
         }
     }
@@ -1114,8 +1170,9 @@ impl EngineStream {
     /// many were moved.
     fn drain_app_output(&mut self) -> io::Result<usize> {
         let produced = self.pull_app_output()?;
-        self.read_decoded.extend_from_slice(&produced);
-        Ok(produced.len())
+        let n = produced.len();
+        append_or_take(&mut self.read_decoded, produced);
+        Ok(n)
     }
 
     /// Hands the engine whatever encoded bytes are already buffered, returning
@@ -1134,7 +1191,9 @@ impl EngineStream {
         Ok(consumed)
     }
 
-    /// Reads from the socket into `read_encoded`. `Ok(0)` means the peer closed.
+    /// Reads from the socket and hands the engine what arrived, leaving what it
+    /// does not take in `read_encoded`. Returns how much was read; `Ok(0)` means
+    /// the peer closed.
     fn poll_read_net(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
         let filled = {
             let Self {
@@ -1148,8 +1207,19 @@ impl EngineStream {
         };
         if filled > 0 {
             let scratch = std::mem::take(&mut self.net_scratch);
-            self.read_encoded.extend_from_slice(&scratch[..filled]);
+            // Straight from the buffer it was read into, unless older bytes
+            // have to go first.
+            let consumed = if self.read_encoded.is_empty() {
+                self.push_net_input(&scratch[..filled])
+            } else {
+                Ok(0)
+            };
+            if let Ok(consumed) = consumed {
+                self.read_encoded
+                    .extend_from_slice(&scratch[consumed..filled]);
+            }
             self.net_scratch = scratch;
+            consumed?;
         }
         Poll::Ready(Ok(filled))
     }
@@ -1312,6 +1382,17 @@ impl EngineStream {
     }
 }
 
+/// Appends `more` to `buf`, by taking it over when `buf` is empty -- the
+/// usual case, since both buffers are drained before the engine is asked for
+/// more -- rather than by copying it.
+fn append_or_take(buf: &mut BytesMut, more: BytesMut) {
+    if buf.is_empty() {
+        *buf = more;
+    } else {
+        buf.extend_from_slice(&more);
+    }
+}
+
 impl Drop for EngineStream {
     fn drop(&mut self) {
         let mut flags = 0u32;
@@ -1392,8 +1473,14 @@ impl AsyncRead for EngineStream {
                 return Poll::Ready(Ok(()));
             }
 
-            if self.drain_app_output()? > 0 {
-                continue;
+            match self.pull_app_output_into(buf)? {
+                Some(0) => {}
+                Some(_) => {
+                    self.read_side_moved();
+                    return Poll::Ready(Ok(()));
+                }
+                None if self.drain_app_output()? > 0 => continue,
+                None => {}
             }
 
             if self.feed_engine_from_read_buffer()? > 0 {
@@ -1453,6 +1540,9 @@ impl AsyncRead for EngineStream {
                 self.net_close_sent = true;
                 // A wait for the engine to finish cannot be satisfied by a
                 // peer that has gone, and has to hear about it.
+                self.read_side_moved();
+            } else if self.read_encoded.is_empty() {
+                // The engine took it, as above.
                 self.read_side_moved();
             }
         }

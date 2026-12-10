@@ -68,10 +68,18 @@ func newTLSHandshake(args pluginArgs) (tlsHandshake, error) {
 		MinVersion:         utls.VersionTLS12,
 	}
 	return func(ctx context.Context, raw net.Conn) (net.Conn, error) {
-		conn := utls.UClient(raw, config.Clone(), hello)
+		own := config.Clone()
+		conn := utls.UClient(raw, own, hello)
 		if err := conn.HandshakeContext(ctx); err != nil {
 			return nil, fmt.Errorf("tls handshake (%s): %w", name, err)
 		}
+		// A browser's ClientHello offers secure renegotiation, and uTLS turns
+		// the feature on to match. A TLS 1.2 server that then used it would
+		// have Write wait for a handshake only the host can feed, on the
+		// host's own thread; see InlineWriteMax. The offer has been sent, so
+		// the fingerprint is unaffected, and refusing is what Go's own client
+		// does. Nothing reads the conn yet, so nothing races with this.
+		own.Renegotiation = utls.RenegotiateNever
 		return conn, nil
 	}, nil
 }

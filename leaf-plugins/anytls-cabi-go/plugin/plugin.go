@@ -215,6 +215,10 @@ func newEngine(args leafabi.CreateArgs) (leafabi.StreamEngine, error) {
 		AppOutputSize: 16 * 1024,
 		NetOutputSize: 18 * 1024,
 		ReadChunk:     16 * 1024,
+		// A stream's Write frames the data, encrypts it and writes it to the
+		// conn underneath. The session's write lock is held over nothing more
+		// than that, and newTLSHandshake rules out renegotiation.
+		InlineWriteMax: 64 * 1024,
 	})
 }
 

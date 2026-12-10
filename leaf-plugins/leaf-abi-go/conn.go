@@ -2,9 +2,12 @@ package leafabi
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
+	"os"
+	"runtime"
 	"sync"
 	"time"
 )
@@ -30,10 +33,13 @@ type ConnEngine struct {
 	outer net.Conn
 	inner *memConn
 
-	handshake func(net.Conn) error
-	reuse     *ConnReuse
-	readChunk int
-	maxAppIn  int
+	handshake  func(net.Conn) error
+	reuse      *ConnReuse
+	readChunk  int
+	maxAppIn   int
+	inlineMax  int
+	inlineRead *InlineRead
+	maxNetIn   int
 
 	appHint   int
 	netHint   int
@@ -42,7 +48,7 @@ type ConnEngine struct {
 	netIn  bytes.Buffer
 	netOut bytes.Buffer
 	appIn  bytes.Buffer
-	appOut bytes.Buffer
+	appOut chunkQueue
 
 	handshakeDone bool
 	closedAppIn   bool
@@ -60,6 +66,14 @@ type ConnEngine struct {
 	// the boundary: the host reads everything that changed when it polls.
 	wakePending bool
 
+	// writing is set while the write loop is in the wrapped conn's Write with
+	// input it has taken out of appIn. Input that arrives then has to queue
+	// behind it, even though appIn is empty.
+	writing bool
+	// inlineWrite is set while Push is in the wrapped conn's Write on the
+	// host's own thread; see writeInlineLocked.
+	inlineWrite bool
+
 	// streamOver is set, on an engine that reuses its connection, once the
 	// peer has ended the stream. Nothing can be sent on it any more, so the
 	// write loop stops and further application input is dropped.
@@ -67,6 +81,17 @@ type ConnEngine struct {
 	// destroyed tells a transport closed by Destroy from one the wrapped conn
 	// closed itself.
 	destroyed bool
+
+	// netInAwaited is set while the host has been told to wait because netIn is
+	// full. Only then does taking from it have to wake the host.
+	netInAwaited bool
+
+	// inlineReading is set once the wrapped conn is read in Pull, on the host's
+	// thread, and no longer by the read loop; see InlineRead. mayRead is then
+	// whether a Read could return something: there was input since the last one
+	// that ran out, or that one filled the buffer it was given.
+	inlineReading bool
+	mayRead       bool
 }
 
 // Handshaker is implemented by conns that have a handshake to finish before
@@ -116,11 +141,72 @@ type ConnEngineConfig struct {
 	// before it starts reporting backpressure. Defaults to 256 KiB.
 	MaxPendingAppInput int
 
+	// InlineWriteMax lets the engine call the wrapped conn's Write on the
+	// host's thread, inside Push, for application input of up to this many
+	// bytes, rather than handing it to a goroutine. That saves two thread
+	// handoffs a write, which is most of what a small write costs. Input
+	// larger than this, or that arrives before the handshake is done or while
+	// earlier input is still queued, takes the goroutine as before.
+	//
+	// Set it only for a conn whose Write, once the handshake is done, waits
+	// for nothing but the conn underneath, which never blocks: not for the
+	// peer, not for a Read, not for a lock held across either. A Write that
+	// does wait would hold up the host's thread, and for ever if it waits for
+	// something only the host can supply. *tls.Conn qualifies; a conn with
+	// flow control of its own does not.
+	//
+	// Zero, the default, never writes on the host's thread.
+	InlineWriteMax int
+
+	// InlineRead, if set, has the engine call the wrapped conn's Read on the
+	// host's thread, inside Pull and straight into the host's buffer, once the
+	// handshake is done. That saves the thread handoffs and the copies a read
+	// loop costs, which for a transfer is more than the decoding.
+	//
+	// It is not for an engine with Reuse, nor for a conn that reads from a
+	// goroutine of its own.
+	InlineRead *InlineRead
+
+	// MaxPendingNetInput is how much network input the engine takes ahead of
+	// the read loop before it has the host wait. Below it the host goes on
+	// reading the socket while the loop decodes. Defaults to 128 KiB, and to
+	// 32 KiB on iOS.
+	MaxPendingNetInput int
+
 	// AppOutputSize, NetOutputSize and OutputBatch are the hints the engine
 	// gives the host. Zero means the SDK's default.
 	AppOutputSize int
 	NetOutputSize int
 	OutputBatch   int
+}
+
+// InlineRead says when the wrapped conn's Read can be called without waiting.
+type InlineRead struct {
+	// Ready is for a conn that cannot resume a Read which ran out of input
+	// halfway. Given the network input not read yet, it returns how large a
+	// buffer takes everything the next Read can return, or 0 if that Read would
+	// need more input than there is. The conn must read no further than the
+	// frame it returns. Its first Read that returns data still runs on the read
+	// loop, and may skip frames; none after that may.
+	//
+	// Nil is for a conn whose Read can be called again after a timeout and goes
+	// on where it was, which is what *tls.Conn does. When the input runs out,
+	// the conn underneath returns os.ErrDeadlineExceeded.
+	Ready func(input []byte) int
+}
+
+// TLSRecordReady is InlineRead.Ready for a conn that reads one TLS record at a
+// time.
+func TLSRecordReady(input []byte) int {
+	const header = 5
+	if len(input) < header {
+		return 0
+	}
+	size := int(binary.BigEndian.Uint16(input[3:header]))
+	if len(input) < header+size {
+		return 0
+	}
+	return header + size
 }
 
 // ConnReuse is how a ConnEngine gets from one stream to the next.
@@ -150,6 +236,15 @@ const (
 	connEngineNetworkName = "leaf-plugin-memory"
 )
 
+// defaultMaxPendingNet is small on iOS, where every connection's buffers count
+// against a network extension's memory limit.
+func defaultMaxPendingNet() int {
+	if runtime.GOOS == "ios" {
+		return 32 * 1024
+	}
+	return 128 * 1024
+}
+
 // NewConnEngine builds a ConnEngine and starts the goroutines that drive it.
 //
 // The returned engine is a StreamEngine; the caller hands it straight back from
@@ -161,21 +256,30 @@ func NewConnEngine(cfg ConnEngineConfig) (*ConnEngine, error) {
 	if r := cfg.Reuse; r != nil && (r.Alive == nil || r.Next == nil || r.Release == nil) {
 		return nil, Errorf(StatusInvalidArgument, "ConnReuse needs Alive, Next and Release")
 	}
+	if cfg.InlineRead != nil && cfg.Reuse != nil {
+		return nil, Errorf(StatusInvalidArgument, "InlineRead cannot be combined with Reuse")
+	}
 	e := &ConnEngine{
-		host:      cfg.Host,
-		handshake: cfg.Handshake,
-		reuse:     cfg.Reuse,
-		readChunk: cfg.ReadChunk,
-		maxAppIn:  cfg.MaxPendingAppInput,
-		appHint:   cfg.AppOutputSize,
-		netHint:   cfg.NetOutputSize,
-		batchHint: cfg.OutputBatch,
+		host:       cfg.Host,
+		handshake:  cfg.Handshake,
+		reuse:      cfg.Reuse,
+		readChunk:  cfg.ReadChunk,
+		maxAppIn:   cfg.MaxPendingAppInput,
+		inlineMax:  cfg.InlineWriteMax,
+		inlineRead: cfg.InlineRead,
+		maxNetIn:   cfg.MaxPendingNetInput,
+		appHint:    cfg.AppOutputSize,
+		netHint:    cfg.NetOutputSize,
+		batchHint:  cfg.OutputBatch,
 	}
 	if e.readChunk <= 0 {
 		e.readChunk = defaultConnReadChunk
 	}
 	if e.maxAppIn <= 0 {
 		e.maxAppIn = defaultMaxPendingApp
+	}
+	if e.maxNetIn <= 0 {
+		e.maxNetIn = defaultMaxPendingNet()
 	}
 	if e.appHint <= 0 {
 		e.appHint = defaultAppOutputSize
@@ -279,7 +383,9 @@ func (e *ConnEngine) PollState() StateFlags {
 	if e.netOut.Len() > 0 {
 		flags |= StateHasNetOutput
 	}
-	if e.appOut.Len() > 0 {
+	// For an inline reader this is only a guess until it has tried, and the
+	// host goes by what a pull returns.
+	if e.appOut.Len() > 0 || (e.inlineReading && e.mayRead && !e.readDone) {
 		flags |= StateHasAppOutput
 	}
 	if !e.closedAppIn && e.appIn.Len() < e.maxAppIn {
@@ -291,17 +397,21 @@ func (e *ConnEngine) PollState() StateFlags {
 	if e.peerClosed {
 		flags |= StatePeerClosed
 	}
-	// Network input has been handed over but the goroutines have not turned it
-	// into output yet. Feeding more would not help; consuming it wakes the
-	// host, which is what gets it polling again.
+	// The read loop is a full buffer of network input behind, or has the last
+	// of it to go through. Feeding more would not help; consuming it wakes the
+	// host, which is what gets it polling again. With less than that pending
+	// the host goes on to the socket, so that reading it and decoding overlap;
+	// output wakes it from there as well.
 	//
 	// Only netIn counts. Pending application input does not mean progress is
 	// coming: the write loop may be waiting on a handshake that is itself
 	// waiting for the host to read from the peer, and reporting BLOCKED then
 	// would park the host on a wake that can never arrive.
-	if e.fatal == nil && !e.transportClosed &&
-		e.netOut.Len() == 0 && e.appOut.Len() == 0 && e.netIn.Len() > 0 {
+	if e.fatal == nil && !e.transportClosed && !e.inlineReading &&
+		e.netOut.Len() == 0 && e.appOut.Len() == 0 && e.netIn.Len() > 0 &&
+		(e.closedNetIn || e.netIn.Len() >= e.maxNetIn) {
 		flags |= StateBlocked
+		e.netInAwaited = true
 	}
 	// The application has filled the input buffer while the write loop is
 	// still busy with what it took before. That is work of the engine's own,
@@ -324,8 +434,9 @@ func (e *ConnEngine) PollState() StateFlags {
 	// so netIn can be empty while a final record is still on its way to
 	// appOut. A host that saw no output and nothing pending would take that
 	// for the end of the stream and lose the record. So the engine is busy
-	// until the read side has finished, which wakes the host.
-	if e.fatal == nil && !e.transportClosed && e.closedNetIn && !e.readDone &&
+	// until the read side has finished, which wakes the host. An inline reader
+	// finishes in the host's next pull instead.
+	if e.fatal == nil && !e.transportClosed && !e.inlineReading && e.closedNetIn && !e.readDone &&
 		e.netOut.Len() == 0 && e.appOut.Len() == 0 {
 		flags |= StateBlocked
 	}
@@ -379,6 +490,10 @@ func (e *ConnEngine) Push(side Side, input []byte) (int, error) {
 			return 0, nil
 		}
 		n := min(room, len(input))
+		if n > 0 && n <= e.inlineMax && e.canWriteInlineLocked() {
+			e.writeInlineLocked(input[:n])
+			return n, nil
+		}
 		if n > 0 {
 			_, _ = e.appIn.Write(input[:n])
 			e.signalLocked()
@@ -387,6 +502,7 @@ func (e *ConnEngine) Push(side Side, input []byte) (int, error) {
 	case SideNet:
 		if len(input) > 0 {
 			_, _ = e.netIn.Write(input)
+			e.mayRead = true
 			e.signalLocked()
 		}
 		return len(input), nil
@@ -395,11 +511,114 @@ func (e *ConnEngine) Push(side Side, input []byte) (int, error) {
 	}
 }
 
+// canWriteInlineLocked reports whether nothing is ahead of new application
+// input: the handshake is over, and the write loop neither holds input nor has
+// any waiting.
+func (e *ConnEngine) canWriteInlineLocked() bool {
+	return e.handshakeDone && !e.writing && e.appIn.Len() == 0 &&
+		e.fatal == nil && !e.transportClosed
+}
+
+// writeInlineLocked writes input to the wrapped conn on the calling thread,
+// which is the host's. Called with e.mu held, and returns with it held; it is
+// released for the write itself, which comes back in through memConn.
+//
+// The write loop stays out of the way meanwhile: it acts only on queued input
+// or a close, and both come from the host, which is here.
+func (e *ConnEngine) writeInlineLocked(input []byte) {
+	var n int
+	var err error
+	e.inlineWrite = true
+	func() {
+		e.mu.Unlock()
+		// Deferred, so that a panic in the wrapped conn unwinds through Push
+		// with the lock in the state Push expects.
+		defer func() {
+			e.mu.Lock()
+			e.inlineWrite = false
+		}()
+		n, err = e.outer.Write(input)
+	}()
+	if err != nil {
+		e.writeFailedLocked(err)
+		return
+	}
+	if n < len(input) {
+		_, _ = e.appIn.Write(input[n:])
+		e.signalLocked()
+	}
+}
+
+// readInlineLocked fills output from the wrapped conn on the calling thread,
+// which is the host's, until the conn runs out of input. Called with e.mu held,
+// and returns with it held; it is released for the reads, which come back in
+// through memConn.
+func (e *ConnEngine) readInlineLocked(output []byte) int {
+	total := 0
+	for total < len(output) {
+		if e.appOut.Len() > 0 {
+			n, _ := e.appOut.Read(output[total:])
+			total += n
+			continue
+		}
+		if e.readDone || !e.mayRead {
+			break
+		}
+		into := output[total:]
+		var chunk []byte
+		// Once the input has ended a Read waits for nothing, and is how the
+		// conn finds out.
+		if ready := e.inlineRead.Ready; ready != nil && !e.closedNetIn && !e.transportClosed {
+			need := ready(e.netIn.Bytes())
+			if need <= 0 {
+				e.mayRead = false
+				break
+			}
+			if need > len(into) {
+				chunk = make([]byte, need)
+				into = chunk
+			}
+		}
+		n, err := e.readOuterLocked(into)
+		if chunk != nil {
+			e.appOut.Put(chunk, n)
+		} else {
+			total += n
+		}
+		if err == nil && n > 0 {
+			continue
+		}
+		if err == nil || (e.inlineRead.Ready == nil && errors.Is(err, os.ErrDeadlineExceeded)) {
+			e.mayRead = false
+			break
+		}
+		e.readEndedLocked(err)
+		e.readDone = true
+		e.signalLocked()
+	}
+	return total
+}
+
+func (e *ConnEngine) readOuterLocked(p []byte) (int, error) {
+	e.mu.Unlock()
+	// Deferred for a panic in the wrapped conn, as in writeInlineLocked.
+	defer e.mu.Lock()
+	return e.outer.Read(p)
+}
+
 func (e *ConnEngine) Pull(side Side, output []byte) (int, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	var source *bytes.Buffer
+	if side == SideApp && e.inlineReading {
+		if n := e.readInlineLocked(output); n > 0 || e.fatal == nil {
+			return n, nil
+		}
+	}
+	var source interface {
+		Len() int
+		Read([]byte) (int, error)
+	}
 	switch side {
 	case SideApp:
 		source = &e.appOut
@@ -425,6 +644,7 @@ func (e *ConnEngine) Close(flags CloseFlags) error {
 	}
 	if flags.Has(CloseNet) {
 		e.closedNetIn = true
+		e.mayRead = true
 	}
 	e.signalLocked()
 	return nil
@@ -510,10 +730,13 @@ func (e *ConnEngine) writeFailedLocked(err error) {
 
 func (e *ConnEngine) run() {
 	// However the read side ends -- the peer's end, a failure, a failed
-	// handshake -- the host may be waiting on it; see PollState.
+	// handshake -- the host may be waiting on it; see PollState. It has not
+	// ended if it is the host's thread that reads from here on.
 	defer func() {
 		e.mu.Lock()
-		e.readDone = true
+		if !e.inlineReading {
+			e.readDone = true
+		}
 		e.notifyLocked()
 		e.mu.Unlock()
 	}()
@@ -542,15 +765,29 @@ func (e *ConnEngine) run() {
 		return
 	}
 	e.handshakeDone = true
+	if e.inlineRead != nil && e.inlineRead.Ready == nil {
+		e.startInlineReadingLocked()
+	}
+	inline := e.inlineReading
 	e.notifyLocked()
 	e.mu.Unlock()
 
+	if inline {
+		e.writeLoop()
+		return
+	}
 	e.wg.Add(1)
 	go func() {
 		defer e.wg.Done()
 		e.writeLoop()
 	}()
 	e.readLoop()
+}
+
+func (e *ConnEngine) startInlineReadingLocked() {
+	e.inlineReading = true
+	// The conn may hold input it read along with the end of the handshake.
+	e.mayRead = true
 }
 
 func (e *ConnEngine) writeLoop() {
@@ -601,6 +838,7 @@ func (e *ConnEngine) writeLoop() {
 		}
 		data := append([]byte(nil), e.appIn.Bytes()...)
 		e.appIn.Reset()
+		e.writing = true
 		// Taking the input is what makes room, so the host has to be told even
 		// though nothing was produced yet.
 		e.notifyLocked()
@@ -608,6 +846,9 @@ func (e *ConnEngine) writeLoop() {
 
 		n, err := e.outer.Write(data)
 		e.mu.Lock()
+		// Cleared together with putting back what was not written, so that no
+		// inline write can get in between.
+		e.writing = false
 		if n < len(data) {
 			prependBuffer(&e.appIn, data[n:])
 		}
@@ -623,24 +864,26 @@ func (e *ConnEngine) writeLoop() {
 }
 
 func (e *ConnEngine) readLoop() {
-	scratch := make([]byte, e.readChunk)
+	chunk := make([]byte, e.readChunk)
 	for {
-		n, err := e.outer.Read(scratch)
+		n, err := e.outer.Read(chunk)
 		if n > 0 {
 			e.mu.Lock()
-			_, _ = e.appOut.Write(scratch[:n])
+			chunk = e.appOut.Put(chunk, n)
+			// A chunk that came back full may not be all of the frame.
+			inline := e.inlineRead != nil && err == nil && n < len(chunk)
+			if inline {
+				e.startInlineReadingLocked()
+			}
 			e.notifyLocked()
 			e.mu.Unlock()
+			if inline {
+				return
+			}
 		}
 		if err != nil {
 			e.mu.Lock()
-			if errors.Is(err, io.EOF) {
-				e.peerClosed = true
-				e.streamOver = e.reuse != nil
-			} else if !e.closedNetIn && !e.closedAppIn &&
-				(!e.transportClosed || (e.reuse != nil && !e.destroyed)) {
-				e.setFatalLocked(err)
-			}
+			e.readEndedLocked(err)
 			e.notifyLocked()
 			e.mu.Unlock()
 			if e.reuse != nil {
@@ -650,6 +893,17 @@ func (e *ConnEngine) readLoop() {
 			}
 			return
 		}
+	}
+}
+
+// readEndedLocked records why the wrapped conn's Read will return no more.
+func (e *ConnEngine) readEndedLocked(err error) {
+	if errors.Is(err, io.EOF) {
+		e.peerClosed = true
+		e.streamOver = e.reuse != nil
+	} else if !e.closedNetIn && !e.closedAppIn &&
+		(!e.transportClosed || (e.reuse != nil && !e.destroyed)) {
+		e.setFatalLocked(err)
 	}
 }
 
@@ -666,7 +920,8 @@ func prependBuffer(buf *bytes.Buffer, data []byte) {
 // --- the in-memory socket --------------------------------------------------
 
 // memConn is the net.Conn the wrapped implementation thinks it is talking to.
-// Reads block until the host pushes network input; writes land in the buffer
+// Reads block until the host pushes network input, unless it is the host's own
+// thread that reads; writes land in the buffer
 // the host pulls network output from.
 type memConn struct {
 	engine *ConnEngine
@@ -678,13 +933,19 @@ func (c *memConn) Read(p []byte) (int, error) {
 	defer e.mu.Unlock()
 
 	for e.netIn.Len() == 0 && !e.closedNetIn && !e.transportClosed {
+		if e.inlineReading {
+			return 0, os.ErrDeadlineExceeded
+		}
 		e.cond.Wait()
 	}
 	if e.netIn.Len() > 0 {
 		n, err := e.netIn.Read(p)
-		// Taking the input clears the reason the host was told to wait, so it
-		// has to be told again even though nothing was produced yet.
-		e.notifyLocked()
+		// The host was told to wait for this, so it has to be told again even
+		// though nothing was produced yet.
+		if e.netInAwaited && (e.closedNetIn || e.netIn.Len() < e.maxNetIn) {
+			e.netInAwaited = false
+			e.notifyLocked()
+		}
 		return n, err
 	}
 	return 0, io.EOF
@@ -698,7 +959,12 @@ func (c *memConn) Write(p []byte) (int, error) {
 		return 0, io.ErrClosedPipe
 	}
 	n, err := e.netOut.Write(p)
-	e.notifyLocked()
+	// During an inline write the host is in Push, and takes network output
+	// before it next waits -- this, and anything the read side adds
+	// meanwhile. Nothing in the engine waits for netOut to grow.
+	if !e.inlineWrite {
+		e.notifyLocked()
+	}
 	return n, err
 }
 
@@ -707,6 +973,7 @@ func (c *memConn) Close() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.transportClosed = true
+	e.mayRead = true
 	e.notifyLocked()
 	return nil
 }

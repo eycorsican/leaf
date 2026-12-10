@@ -23,6 +23,7 @@ import (
 	"time"
 
 	anytls "github.com/anytls/sing-anytls"
+	utls "github.com/metacubex/utls"
 	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
@@ -340,6 +341,61 @@ func TestFingerprints(t *testing.T) {
 			s := startServer(t, serverOptions{password: password})
 			c := dial(t, dialTCP(t, s.addr()), args, ipv4(80))
 			echo(t, c, []byte("through a "+name+" ClientHello"))
+		})
+	}
+}
+
+// The padding scheme is the point of AnyTLS, and it is defined over TLS
+// records. This reads the records the plugin actually put on the wire and
+// checks the first ones against the default scheme:
+//
+//	0=30-30                 authentication: 32 + 2 + 30 bytes of padding
+//	1=100-400               settings, SYN and the destination, padded
+//	2=400-500,c,...         the first application write, padded up to one record
+//
+// It is the test that fails if anything between the library and the socket --
+// the TLS stack, ConnEngine, the host's pull loop -- merges or splits writes.
+// A browser fingerprint has uTLS accept TLS 1.2 renegotiation, during which
+// Write waits for the peer -- on the host's thread, with InlineWriteMax set.
+// Whether a conn would accept one shows in its keying material, which is
+// refused while renegotiation is on.
+func TestFingerprintsDoNotLeaveRenegotiationOn(t *testing.T) {
+	listener, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		Certificates: []tls.Certificate{serverCert(t).tls},
+		MaxVersion:   tls.VersionTLS12,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func() { _, _ = io.Copy(io.Discard, conn) }()
+		}
+	}()
+	for _, name := range []string{"chrome", "firefox", "safari"} {
+		t.Run(name, func(t *testing.T) {
+			handshake, err := newTLSHandshake(pluginArgs{Insecure: true, ServerName: "example.com", Fingerprint: name})
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw := dialTCP(t, listener.Addr().String())
+			defer raw.Close()
+			conn, err := handshake(context.Background(), raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			state := conn.(*utls.UConn).ConnectionState()
+			if state.Version != utls.VersionTLS12 {
+				t.Fatalf("negotiated %#x, want TLS 1.2", state.Version)
+			}
+			if _, err := state.ExportKeyingMaterial("test", nil, 16); err != nil {
+				t.Fatalf("renegotiation looks to be on: %v", err)
+			}
 		})
 	}
 }

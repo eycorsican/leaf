@@ -53,6 +53,22 @@ pipe, reports `StateBlocked` with a call to `Host.Wake` while those goroutines
 are what it is waiting on, and joins them in `Destroy` as the ABI requires.
 `tls-cabi-go` is four lines of it.
 
+Those goroutines cost a thread handoff each way, which for most traffic is more
+than the protocol's own work. `InlineWriteMax` saves the pair on the sending
+side: application input up to that size is written to the wrapped conn on the
+host's thread, inside `Push`. It is off by default, and only for a conn whose
+`Write` never waits for the peer once the handshake is done. Watch for TLS
+renegotiation, which uTLS turns on along with a browser fingerprint;
+`anytls-cabi-go` turns it off again.
+
+`InlineRead` does the same on the receiving side: `Pull` calls the wrapped
+conn's `Read`, which decodes straight into the host's buffer. The conn has to
+either resume a `Read` that timed out, as `*tls.Conn` does, or read one frame at
+a time, with `InlineRead.Ready` saying when a whole one is there, as
+`shadowtls-cabi-go` does. A conn that reads from a goroutine of its own can do
+neither, AnyTLS's session being one. There the host reads the socket ahead of
+the decoding, up to `MaxPendingNetInput`.
+
 An engine that is a pure state machine over buffers -- most protocol codecs are
 -- wants none of that and implements `StreamEngine` directly, as
 `trojan-cabi-go` does.
