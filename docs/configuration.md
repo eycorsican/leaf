@@ -810,8 +810,8 @@ loopback.
 | `WS_HALF_CLOSE` | *Flexible.* Signal half-close over WebSocket with a Close frame; only safe between leaf nodes | `false` |
 | `UDP_SESSION_TIMEOUT` | Seconds before an idle UDP session ends | `30` |
 | `UDP_SESSION_TIMEOUT_CHECK_INTERVAL` | Seconds between checks | `10` |
-| `LINK_BUFFER_SIZE` | Relay buffer, KiB | `2` |
-| `DATAGRAM_BUFFER_SIZE` | Datagram buffer, KiB | `2` |
+| `LINK_BUFFER_SIZE` | Relay buffer for each direction of a TCP connection, KiB | `32` (iOS `16`) |
+| `DATAGRAM_BUFFER_SIZE` | Receive buffer for one UDP datagram, KiB; a larger datagram is truncated | `64` (iOS `2`) |
 | `UDP_UPLINK_CHANNEL_SIZE`, `UDP_DOWNLINK_CHANNEL_SIZE` | Queued datagrams per direction | `256` |
 
 ### Transports

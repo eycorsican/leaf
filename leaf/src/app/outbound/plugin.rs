@@ -481,8 +481,19 @@ struct EngineReliableDatagramSendHalf {
     send_half: tokio::io::WriteHalf<AnyStream>,
 }
 
+/// How much a plugin stream reads from its socket at a time, and so how much
+/// it hands an engine in one push. Each push is a call across the boundary,
+/// and for an engine with threads of its own a hand-off and a wake back, so a
+/// larger read costs fewer of them. Small on iOS, where every connection's
+/// buffers count against a network extension's memory limit.
+const READ_CHUNK: usize = if cfg!(target_os = "ios") {
+    16 * 1024
+} else {
+    64 * 1024
+};
+
 /// How much to read from the socket in one go for a stream engine.
-const NET_READ_CHUNK: usize = 16 * 1024;
+const NET_READ_CHUNK: usize = READ_CHUNK;
 
 /// How much decoded output to hold for a reader that is not keeping up before
 /// declaring the engine stalled. Only reached by an engine that refuses
@@ -494,7 +505,7 @@ const MAX_BUFFERED_APP_OUTPUT: usize = 256 * 1024;
 /// anything, so this has to clear the largest frame worth waiting for.
 const MAX_BUFFERED_NET_INPUT: usize = 256 * 1024;
 
-const RELIABLE_DATAGRAM_READ_CHUNK: usize = 16 * 1024;
+const RELIABLE_DATAGRAM_READ_CHUNK: usize = READ_CHUNK;
 
 /// How much undecodable input to hold before giving up on a peer. A frame that
 /// never completes would otherwise grow the buffer without bound.
