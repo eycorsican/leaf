@@ -26,7 +26,7 @@ cargo test -p leaf-e2e -- --strict          # a skipped case is a failure
 ```
 
 Plugins are built by the harness, not by you: it invokes `cargo build`,
-`go build`, the C compiler and `zig build-lib` for the artifacts the selected
+`go build`, the C compiler and `zig build` for the artifacts the selected
 cases need, into the same target directory, so nothing is recompiled twice.
 Filtering down to one case builds only what that case needs. `CC` selects the C
 compiler, so a cross or sanitized lane can point at the one cargo is using.
@@ -71,7 +71,7 @@ Toolchains, all of which must be on `PATH`:
 | CMake, and NASM on x86-64 | leaf's default crypto backend | `aws-lc-sys` builds them on Windows. A build that fails inside that crate rather than in leaf is this line |
 | A GCC-style C compiler | the C plugin, and cgo for the Go plugins | MSYS2 `mingw-w64-x86_64-gcc`, or a Clang named in `CC`. `cl` will not do: the plugin is built with GCC-style flags. On ARM64 the MinGW `gcc` distributions are x86-64 and produce a DLL leaf cannot load, and cgo additionally needs the GNU ABI rather than the MSVC one -- see the Go section below for the two variables that sort this out |
 | Go | the Go plugins | `go build -buildmode=c-shared` needs `CGO_ENABLED=1` and the compiler above. On ARM64 read the next section before spending time on it |
-| Zig 0.16 | the Zig plugin | the harness targets `*-windows-gnu` so Zig's bundled mingw-w64 is used and Visual Studio is not required. On ARM64 install the **x86-64** release: the `aarch64-windows` build of 0.16.0 faults on any compilation at all, and Zig cross-compiles to `aarch64-windows-gnu` perfectly well from x86-64 under emulation |
+| Zig 0.16 or 0.17 | the Zig plugin | the harness targets `*-windows-gnu` so Zig's bundled mingw-w64 is used and Visual Studio is not required. On ARM64 install the **x86-64** release: the `aarch64-windows` build of 0.16.0 faults on any compilation at all, and Zig cross-compiles to `aarch64-windows-gnu` perfectly well from x86-64 under emulation |
 
 #### The Go lane, and why `LEAF_E2E_CC` exists
 

@@ -6,8 +6,10 @@ It is the counterpart of [`socks5-cabi-c`](../socks5-cabi-c) and does the same
 thing the same way, on purpose: the two together are what says the ABI is a
 contract rather than a Rust or a Go interface with a C-shaped hole in it.
 
-Zig reads the ABI header directly through `@cImport`, so there is no binding
-layer and no second copy of the declarations to keep in step. Like the C plugin
+`build.zig` translates the ABI header with `translate-c` and hands it to the
+plugin as the module `c`, so there is no hand-written binding layer and no
+second copy of the declarations to keep in step. (`@cImport` would do the same
+from the source, but Zig 0.17 removed it; this way builds on 0.16 and 0.17.) Like the C plugin
 it has no runtime, no threads and no allocator of its own beyond libc's, so
 every call returns immediately and `LEAF_STREAM_ENGINE_STATE_BLOCKED` is never
 needed.
@@ -45,9 +47,8 @@ zig build                    # the shared library, under zig-out
 zig build test               # the unit tests in src/main.zig
 ```
 
-The end-to-end harness calls `zig build-lib` directly instead, because it has to
-name the output path; `build.zig` is here so the plugin can be built and tested
-on its own, the way a third-party plugin would be.
+The end-to-end harness runs the same `zig build`, with `--prefix` pointing into
+cargo's target directory, and copies the library out from there.
 
 ## One thing the header cannot say in Zig
 
