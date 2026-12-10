@@ -1,10 +1,11 @@
 //! Standalone build for the SOCKS5 Zig plugin.
 //!
 //! `zig build` produces the shared library under `zig-out`, and `zig build
-//! test` runs the unit tests in `src/main.zig`. leaf's own end-to-end harness
-//! calls `zig build-lib` directly instead, because it needs to name the output
-//! path; this file is here so the plugin can be built and tested on its own,
-//! the way a third-party plugin would be.
+//! test` runs the unit tests in `src/main.zig`. leaf's end-to-end harness
+//! builds it the same way, with `--prefix`, and copies the library out.
+//!
+//! The ABI header is translated here and imported as the module `c`, rather
+//! than with `@cImport`, which Zig 0.17 removed. Works on 0.16 and 0.17.
 
 const std = @import("std");
 
@@ -12,14 +13,20 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
+    const abi = b.addTranslateC(.{
+        .root_source_file = b.path("../../leaf-plugin-abi/include/leaf_plugin_abi.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+
     const module = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
-        // libc for the allocator and for the C ABI header.
+        // libc for the allocator.
         .link_libc = true,
+        .imports = &.{.{ .name = "c", .module = abi.createModule() }},
     });
-    module.addIncludePath(b.path("../../leaf-plugin-abi/include"));
 
     const library = b.addLibrary(.{
         .name = "socks5_cabi_zig",

@@ -26,9 +26,8 @@
 
 const std = @import("std");
 
-const c = @cImport({
-    @cInclude("leaf_plugin_abi.h");
-});
+// leaf_plugin_abi.h, translated by build.zig: Zig 0.17 has no @cImport.
+const c = @import("c");
 
 const plugin_name = "leaf-socks5-cabi-zig-plugin";
 const plugin_version = "0.1.0";
@@ -1176,7 +1175,8 @@ test "creation refuses what it cannot use" {
     const empty_domain = domainDestination("", 80);
     try testing.expect(createInstanceForTest("", &empty_domain) == null);
 
-    const too_long = domainDestination("a" ** (max_domain_len + 1), 80);
+    const too_long_name: [max_domain_len + 1]u8 = @splat('a');
+    const too_long = domainDestination(&too_long_name, 80);
     try testing.expect(createInstanceForTest("", &too_long) == null);
 
     // With no instance to ask, the host reads the reason from the thread the
@@ -1253,9 +1253,9 @@ test "the descriptor is what the host expects" {
         d.stream.*.connect_type,
     );
     // Every entry is required: the host refuses a vtable with a hole in it.
-    inline for (@typeInfo(c.StreamEnginePlugin).@"struct".fields) |field| {
-        if (@typeInfo(field.type) == .optional) {
-            try testing.expect(@field(d.stream.*, field.name) != null);
+    inline for (comptime std.meta.fieldNames(c.StreamEnginePlugin)) |name| {
+        if (@typeInfo(@FieldType(c.StreamEnginePlugin, name)) == .optional) {
+            try testing.expect(@field(d.stream.*, name) != null);
         }
     }
     // The same pointer every time: the host reads it once and keeps it.
@@ -1281,7 +1281,7 @@ test "the buffer survives partial reads" {
     }
 
     // One append far larger than the initial capacity, to grow it.
-    const big = [_]u8{0x5a} ** 8192;
+    const big: [8192]u8 = @splat(0x5a);
     try b.append(&big);
     try testing.expectEqual(big.len, b.len());
 }

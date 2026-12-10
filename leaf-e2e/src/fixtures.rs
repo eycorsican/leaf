@@ -93,14 +93,11 @@ enum Kind {
         source: &'static str,
         stem: &'static str,
     },
-    /// A Zig shared library.
-    ///
-    /// Built with `zig build-lib` rather than `zig build`, because the harness
-    /// has to name the output path; the plugin ships a `build.zig` for anyone
-    /// building it on its own.
+    /// A Zig shared library, built with the plugin's own `build.zig` -- which
+    /// is where the ABI header is translated, as Zig 0.17 has no `@cImport` --
+    /// into a prefix of the harness's, and copied out from there.
     ZigShared {
         dir: &'static str,
-        root: &'static str,
         stem: &'static str,
     },
     /// A server from another project, built from its source at a pinned
@@ -244,7 +241,6 @@ impl Fixture {
             },
             Fixture::Socks5CabiZig => Kind::ZigShared {
                 dir: "leaf-plugins/socks5-cabi-zig",
-                root: "src/main.zig",
                 stem: "socks5_cabi_zig",
             },
             Fixture::AnytlsCabiGo => Kind::GoCShared {
@@ -471,34 +467,34 @@ impl Fixture {
                 }
                 run(cmd, &format!("{} {}/{}", compiler.join(" "), dir, source))?;
             }
-            Kind::ZigShared {
-                dir, root: source, ..
-            } => {
+            Kind::ZigShared { dir, stem } => {
                 ensure_toolchain("zig", &["version"], "Zig toolchain")?;
+                let prefix = out.with_file_name(format!("zig-{}", stem));
                 let mut cmd = Command::new("zig");
-                cmd.current_dir(root.join(dir)).args([
-                    "build-lib",
-                    "-dynamic",
-                    "-lc",
-                    "-OReleaseSafe",
-                ]);
+                cmd.current_dir(root.join(dir))
+                    .args(["build", "-Doptimize=ReleaseSafe", "--prefix"])
+                    .arg(&prefix);
                 if cfg!(target_os = "windows") {
                     // Zig's native target on Windows is the MSVC ABI, whose
                     // libc it can only find if Visual Studio is installed.
                     // The GNU target uses the mingw-w64 Zig ships with, so a
                     // Zig download is the whole toolchain. What comes out is a
                     // plain C ABI DLL either way.
-                    cmd.arg("-target").arg(if cfg!(target_arch = "aarch64") {
-                        "aarch64-windows-gnu"
+                    cmd.arg(if cfg!(target_arch = "aarch64") {
+                        "-Dtarget=aarch64-windows-gnu"
                     } else {
-                        "x86_64-windows-gnu"
+                        "-Dtarget=x86_64-windows-gnu"
                     });
                 }
-                cmd.arg("-I")
-                    .arg(root.join("leaf-plugin-abi/include"))
-                    .arg(format!("-femit-bin={}", out.display()))
-                    .arg(source);
-                run(cmd, &format!("zig build-lib {}/{}", dir, source))?;
+                run(cmd, &format!("zig build {}", dir))?;
+                // `zig build` installs a DLL under bin/ and anything else
+                // under lib/.
+                let built = prefix
+                    .join(if cfg!(target_os = "windows") { "bin" } else { "lib" })
+                    .join(dylib_file_name(stem));
+                std::fs::copy(&built, &out).with_context(|| {
+                    format!("copy {} to {}", built.display(), out.display())
+                })?;
             }
         }
         if !out.exists() {
