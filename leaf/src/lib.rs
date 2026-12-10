@@ -143,9 +143,13 @@ impl RuntimeManager {
     /// the Wi-Fi SSID or the carrier, kept only as its SHA-256; empty:
     /// unknown).
     /// Every `standby` group switches to its state for that network (fresh
-    /// for a new or unknown one).
+    /// for a new or unknown one). The idle connections plugin outbounds keep
+    /// are closed, those of other runtimes in the process too; it does no harm
+    /// to call this when the network is the same after all.
     #[allow(unused_variables)]
     pub fn network_changed(&self, network_id: &str) {
+        #[cfg(feature = "plugin")]
+        app::outbound::plugin::network_changed();
         #[cfg(feature = "outbound-standby")]
         for g in self.standby_groups.lock().unwrap().iter() {
             g.switch_network(network_id);
@@ -454,7 +458,7 @@ pub fn shutdown(key: RuntimeId) -> bool {
 /// `ConnectivityManager`; the id is opaque, e.g. the SSID or the carrier,
 /// kept only as its SHA-256, empty if unknown): every `standby` group
 /// switches to that network's remembered state (fresh for a new or unknown
-/// network). False if no such runtime runs.
+/// network), and idle plugin connections are closed. False if no such runtime runs.
 pub fn network_changed(key: RuntimeId, network_id: &str) -> bool {
     let m = RUNTIME_MANAGER
         .lock()

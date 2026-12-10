@@ -138,6 +138,15 @@ func (d *Driver) drain() {
 				d.appMu.Unlock()
 			}
 		}
+		// Still holding calls: these flags are about the stream there is now,
+		// which Reopen could replace.
+		d.appMu.Lock()
+		drained := !flags.Has(leafabi.StateHasAppOutput) && appOut == 0
+		if drained && (flags.Has(leafabi.StatePeerClosed) || flags.Has(leafabi.StateReusable) ||
+			(d.netClosed && !flags.Has(leafabi.StateBlocked))) {
+			d.appClosed = true
+		}
+		d.appMu.Unlock()
 		d.calls.Unlock()
 
 		if len(netBytes) > 0 {
@@ -156,13 +165,6 @@ func (d *Driver) drain() {
 			d.fail(errors.New("the engine reported FATAL"))
 			return
 		}
-		d.appMu.Lock()
-		drained := !flags.Has(leafabi.StateHasAppOutput) && appOut == 0
-		if drained && (flags.Has(leafabi.StatePeerClosed) ||
-			(d.netClosed && !flags.Has(leafabi.StateBlocked))) {
-			d.appClosed = true
-		}
-		d.appMu.Unlock()
 		if len(netBytes) == 0 && appOut == 0 {
 			time.Sleep(pollPeriod)
 		}
@@ -324,6 +326,32 @@ func (d *Driver) ShutdownApp(timeout time.Duration) error {
 		}
 		time.Sleep(pollPeriod)
 	}
+}
+
+// Reopen starts another stream on the engine's connection, as the host does
+// for a later session. It waits for the engine to report StateReusable, and
+// drops what the test did not read of the last stream.
+func (d *Driver) Reopen(args leafabi.CreateArgs, timeout time.Duration) error {
+	reopener, ok := d.engine.(leafabi.Reopener)
+	if !ok {
+		return fmt.Errorf("a %T cannot be reopened", d.engine)
+	}
+	if state, ok := d.WaitFor(leafabi.StateReusable, timeout); !ok {
+		return fmt.Errorf("the engine never became reusable (state %#x)", uint32(state))
+	}
+	d.calls.Lock()
+	defer d.calls.Unlock()
+	if err := reopener.Reopen(args); err != nil {
+		return err
+	}
+	if state := d.engine.PollState(); state.Has(leafabi.StateReusable) {
+		return fmt.Errorf("the engine still reports its last stream as over (state %#x)", uint32(state))
+	}
+	d.appMu.Lock()
+	defer d.appMu.Unlock()
+	d.app.Reset()
+	d.appClosed = false
+	return nil
 }
 
 // State reads the engine's state flags.

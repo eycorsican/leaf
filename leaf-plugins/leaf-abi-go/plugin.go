@@ -170,6 +170,15 @@ const (
 	// moment the last of that output is ready to pull, and wake the host when
 	// it clears.
 	StateAppClosePending StateFlags = C.LEAF_STREAM_ENGINE_STATE_APP_CLOSE_PENDING
+	// StateReusable says the stream is over in both directions and the
+	// connection under it is not, so that Reopener.Reopen can start another on
+	// it. Set it once nothing more will be decoded and whatever ends the
+	// stream towards the peer is ready to pull, holding StateAppClosePending
+	// until then. The host ends the application's stream on it, and may keep
+	// the connection, driving the engine meanwhile; clearing the flag says the
+	// connection is of no more use. Only for a plugin that sets
+	// StreamEngineSpec.ReusesConnections, and only when CreateArgs.HostReuses.
+	StateReusable StateFlags = C.LEAF_STREAM_ENGINE_STATE_REUSABLE
 )
 
 // Has reports whether every flag in other is set.
@@ -238,6 +247,10 @@ type StreamEngineSpec struct {
 	ConnectType ConnectType
 	// New builds one engine instance, once per connection.
 	New func(CreateArgs) (StreamEngine, error)
+	// ReusesConnections says the engines implement Reopener. The host then
+	// keeps a connection whose engine reports StateReusable for a later
+	// session to the same outbound.
+	ReusesConnections bool
 }
 
 // DatagramEngineSpec describes a plugin's datagram engine.
@@ -385,9 +398,11 @@ func publish(slot int, p Plugin) {
 	// allocated once and never freed.
 	slots[slot].logTarget = staticCString(target)
 	var connect ConnectType
+	var reuses bool
 	var transport TransportType
 	if p.Stream != nil {
 		connect = p.Stream.ConnectType
+		reuses = p.Stream.ReusesConnections
 	}
 	if p.Datagram != nil {
 		transport = p.Datagram.TransportType
@@ -398,6 +413,7 @@ func publish(slot int, p Plugin) {
 		staticCString(p.Version),
 		cbool(p.Stream != nil),
 		C.leaf_stream_connect_type_t(connect),
+		cbool(reuses),
 		cbool(p.Datagram != nil),
 		C.leaf_datagram_transport_type_t(transport),
 	)

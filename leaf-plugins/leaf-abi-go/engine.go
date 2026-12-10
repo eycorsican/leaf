@@ -43,6 +43,11 @@ type CreateArgs struct {
 	HostABIMinor uint32
 }
 
+// HostReuses reports whether the host knows StateReusable, which came with ABI
+// minor 3. Against one that does not, an engine should end its connection with
+// its stream: the host would otherwise wait for the socket to end.
+func (a CreateArgs) HostReuses() bool { return a.HostABIMinor >= 3 }
+
 // StreamEngine is a byte-stream codec with two sides. The host owns the socket
 // and drives the engine in a loop: read PollState, push what it asks for, pull
 // what it offers, repeat.
@@ -108,6 +113,16 @@ type DatagramEngine interface {
 type OutputHinter interface {
 	SuggestOutputSize(side Side) int
 	SuggestOutputBatch(side Side) int
+}
+
+// Reopener is implemented by a StreamEngine that can carry one stream after
+// another on its connection; see StateReusable.
+type Reopener interface {
+	// Reopen starts another stream on an engine that reports StateReusable, as
+	// if it had just been built with these args. Only Destination differs from
+	// the ones it was built with, and Host is the same handle. It must not
+	// block. On an error the host destroys the engine and connects afresh.
+	Reopen(args CreateArgs) error
 }
 
 // instance is what a plugin instance pointer resolves to.

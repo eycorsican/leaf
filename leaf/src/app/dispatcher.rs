@@ -301,56 +301,85 @@ impl Dispatcher {
             return;
         };
 
-        let handshake_start = tokio::time::Instant::now();
-        let stream =
-            match crate::proxy::connect_stream_outbound(&sess, self.dns_client.clone(), &h).await {
-                Ok(s) => s,
-                Err(e) => {
-                    debug!(
-                        "connect outbound src={} dst={} out={} err={}",
-                        &sess.source,
-                        &sess.destination,
-                        &h.tag(),
-                        e
-                    );
-                    log_request(&sess, h.tag(), None);
-                    self.stat_manager.read().await.record_failed_session(&sess);
-                    return;
-                }
-            };
+        let th = match h.stream() {
+            Ok(th) => th,
+            Err(e) => {
+                debug!("get stream handler, err={}", e);
+                log_request(&sess, h.tag(), None);
+                self.stat_manager.read().await.record_failed_session(&sess);
+                return;
+            }
+        };
 
-        let (stream, stats_wrapped) = if let Some(s) = stream {
-            let s = self.stat_manager.write().await.stat_stream(s, sess.clone());
-            (Some(s), true)
-        } else {
+        let handshake_start = tokio::time::Instant::now();
+
+        // A connection that may outlive this session cannot carry its
+        // statistics, so they go on the client's side.
+        sess.keep_conn = crate::proxy::may_reuse_connection(&sess, th.as_ref());
+        let mut stats_wrapped = false;
+        if sess.keep_conn {
             lhs = self
                 .stat_manager
                 .write()
                 .await
                 .stat_inbound_stream(lhs, sess.clone());
-            (None, true)
+            stats_wrapped = true;
+        }
+        let reused = if sess.keep_conn {
+            handshake(th.bounds_own_handshake(), th.reuse(&sess, Some(&mut lhs))).await
+        } else {
+            Ok(None)
         };
 
-        let th = match h.stream() {
-            Ok(th) => th,
-            Err(e) => {
-                debug!("get stream handler, err={}", e);
-                return;
+        let handled = match reused {
+            Ok(Some(rhs)) => Ok(rhs),
+            Err(e) => Err(e),
+            Ok(None) => {
+                let stream = match crate::proxy::connect_stream_outbound(
+                    &sess,
+                    self.dns_client.clone(),
+                    &h,
+                )
+                .await
+                {
+                    Ok(s) => s,
+                    Err(e) => {
+                        debug!(
+                            "connect outbound src={} dst={} out={} err={}",
+                            &sess.source,
+                            &sess.destination,
+                            &h.tag(),
+                            e
+                        );
+                        log_request(&sess, h.tag(), None);
+                        self.stat_manager.read().await.record_failed_session(&sess);
+                        return;
+                    }
+                };
+
+                let stream = match stream {
+                    _ if stats_wrapped => stream,
+                    Some(s) => {
+                        Some(self.stat_manager.write().await.stat_stream(s, sess.clone()))
+                    }
+                    None => {
+                        lhs = self
+                            .stat_manager
+                            .write()
+                            .await
+                            .stat_inbound_stream(lhs, sess.clone());
+                        None
+                    }
+                };
+                handshake(th.bounds_own_handshake(), th.handle(&sess, Some(&mut lhs), stream)).await
             }
         };
-        match handshake(th.bounds_own_handshake(), th.handle(&sess, Some(&mut lhs), stream)).await {
+
+        match handled {
             Ok(mut rhs) => {
                 let elapsed = tokio::time::Instant::now().duration_since(handshake_start);
 
                 log_request(&sess, h.tag(), Some(elapsed.as_millis()));
-
-                if !stats_wrapped {
-                    rhs = self
-                        .stat_manager
-                        .write()
-                        .await
-                        .stat_stream(rhs, sess.clone());
-                }
 
                 match common::io::copy_buf_bidirectional_with_timeout(
                     &mut lhs,
@@ -402,9 +431,16 @@ impl Dispatcher {
             return Err(io::Error::other("handler not found"));
         };
 
+        let th = h.stream()?;
+        sess.keep_conn = crate::proxy::may_reuse_connection(&sess, th.as_ref());
+        if sess.keep_conn {
+            let reused = handshake(th.bounds_own_handshake(), th.reuse(&sess, None)).await?;
+            if let Some(stream) = reused {
+                return Ok(stream);
+            }
+        }
         let stream =
             crate::proxy::connect_stream_outbound(&sess, self.dns_client.clone(), &h).await?;
-        let th = h.stream()?;
         handshake(th.bounds_own_handshake(), th.handle(&sess, None, stream)).await
     }
 

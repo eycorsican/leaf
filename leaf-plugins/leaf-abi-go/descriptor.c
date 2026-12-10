@@ -55,6 +55,10 @@ static leaf_engine_status_t stream_push_shim(
     return leafabi_stream_push(instance, side, (uint8_t*)input, input_len, consumed);
 }
 
+static leaf_engine_status_t stream_reopen_shim(void* instance, const EngineCreateArgs* args) {
+    return leafabi_stream_reopen(instance, (EngineCreateArgs*)args);
+}
+
 static leaf_engine_status_t datagram_encode_shim(
     void* instance,
     const uint8_t* payload,
@@ -221,6 +225,7 @@ void leafabi_descriptor_configure(
     const char* version,
     int has_stream,
     leaf_stream_connect_type_t connect_type,
+    int reuses_connections,
     int has_datagram,
     leaf_datagram_transport_type_t transport_type) {
     if (slot < 0 || slot >= LEAFABI_MAX_PLUGINS) {
@@ -242,6 +247,7 @@ void leafabi_descriptor_configure(
         e->get_last_error = STREAM_LAST_ERROR[slot];
         e->suggest_output_size = leafabi_stream_output_size;
         e->suggest_output_batch = leafabi_stream_output_batch;
+        e->reopen = reuses_connections ? stream_reopen_shim : NULL;
         d->stream = e;
     } else {
         d->stream = NULL;

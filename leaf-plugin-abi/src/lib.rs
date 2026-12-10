@@ -133,7 +133,8 @@ pub const PLUGIN_ABI_MAJOR: u32 = 2;
 ///
 /// 1 added [`PluginDescriptor::flags`].
 /// 2 added [`STREAM_ENGINE_STATE_APP_CLOSE_PENDING`].
-pub const PLUGIN_ABI_MINOR: u32 = 2;
+/// 3 added [`STREAM_ENGINE_STATE_REUSABLE`] and [`StreamEnginePlugin::reopen`].
+pub const PLUGIN_ABI_MINOR: u32 = 3;
 
 /// [`PluginDescriptor::flags`]: this plugin embeds a language runtime and must
 /// never be unmapped.
@@ -279,6 +280,32 @@ pub const STREAM_ENGINE_STATE_BLOCKED: u32 = 1 << 8;
 /// ready to pull. A host older than minor 2 ignores the bit, which leaves it
 /// where every host was before.
 pub const STREAM_ENGINE_STATE_APP_CLOSE_PENDING: u32 = 1 << 9;
+/// The stream this instance was carrying is over, in both directions, and the
+/// connection under it is not: [`StreamEnginePlugin::reopen`] can start another
+/// on it.
+///
+/// For a protocol that ends a stream with a message of its own rather than by
+/// closing the connection. Set it once nothing more will be decoded for the
+/// application and whatever ends the stream towards the peer is ready to pull,
+/// whichever side ended it. Output of either kind may still be waiting; the
+/// host takes it. An engine that reports
+/// [`STREAM_ENGINE_STATE_APP_CLOSE_PENDING`] goes on doing so until it sets
+/// this, or the host shuts the connection down in between.
+///
+/// Once the application has had the last of the output, a host that sees this
+/// reports end of stream to it, though the socket is still open, and discards
+/// what it writes. The host may then keep the connection for later. While it
+/// does, it goes on driving the engine -- moving its network output, pushing
+/// what the peer sends -- so the engine can answer a keepalive. Clearing the
+/// flag, or producing application output, says the connection is no use any
+/// more, and the host destroys the instance.
+///
+/// The host need not keep it: it may destroy the instance at any time, and one
+/// older than minor 3 ignores the bit, and then reports end of stream only when
+/// the socket ends. An engine should look at
+/// [`EngineCreateArgs::host_abi_minor`], and against an older host end the
+/// connection with the stream.
+pub const STREAM_ENGINE_STATE_REUSABLE: u32 = 1 << 10;
 
 /// Passed to `close`: the application has finished writing, so the engine
 /// should emit whatever its protocol uses to say so -- after anything it still
@@ -432,8 +459,8 @@ pub struct EngineCreateArgs {
 /// loop: read `poll_state`, `push` what that asks for, `pull` what it offers,
 /// and repeat. The engine never touches a socket and never blocks.
 ///
-/// Every entry here is required: the host refuses to load a plugin whose stream
-/// vtable leaves one null.
+/// Every entry here is required except `reopen`: the host refuses to load a
+/// plugin whose stream vtable leaves any other null.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct StreamEnginePlugin {
@@ -484,6 +511,20 @@ pub struct StreamEnginePlugin {
     /// How many `pull` calls of that size the host should make in a row before
     /// going back to the socket. Also clamped.
     pub suggest_output_batch: Option<unsafe extern "C" fn(*mut c_void, u32) -> usize>,
+    /// Starts another stream on the connection of an instance that reports
+    /// [`STREAM_ENGINE_STATE_REUSABLE`], as if it had just been created with
+    /// these arguments. Null for an engine whose connections carry one stream
+    /// each, which is every engine from before minor 3.
+    ///
+    /// Only `destination` differs from what `create_instance` was given. The
+    /// callbacks and their `host_ctx` are the same ones, so the engine may go
+    /// on using those it has. Both sides of the stream are open again, and
+    /// `STREAM_ENGINE_STATE_REUSABLE` must be clear when this returns.
+    ///
+    /// Like every entry but `destroy_instance` it must not block. On any status
+    /// but [`ENGINE_STATUS_OK`] the host destroys the instance and connects
+    /// afresh, so failing here costs the application nothing.
+    pub reopen: Option<unsafe extern "C" fn(*mut c_void, *const EngineCreateArgs) -> i32>,
 }
 
 /// The datagram engine vtable.
@@ -623,6 +664,7 @@ impl_abi_struct!(
     "engine create args",
     last = host_abi_minor: u32
 );
+// `suggest_output_batch` and not `reopen`, for the same reason.
 impl_abi_struct!(
     StreamEnginePlugin,
     "stream engine",

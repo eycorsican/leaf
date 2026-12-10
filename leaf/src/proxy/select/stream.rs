@@ -29,6 +29,20 @@ impl OutboundStreamHandler for Handler {
         a.stream().map(|h| h.bounds_own_handshake()).unwrap_or(false)
     }
 
+    fn reuses_connections(&self) -> bool {
+        let a = &self.actors[self.selected.load(Ordering::Relaxed)];
+        a.stream().map(|h| h.reuses_connections()).unwrap_or(false)
+    }
+
+    async fn reuse<'a>(
+        &'a self,
+        sess: &'a Session,
+        lhs: Option<&mut AnyStream>,
+    ) -> io::Result<Option<AnyStream>> {
+        let a = &self.actors[self.selected.load(Ordering::Relaxed)];
+        a.stream()?.reuse(sess, lhs).await
+    }
+
     async fn handle<'a>(
         &'a self,
         sess: &'a Session,

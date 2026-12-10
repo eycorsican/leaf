@@ -53,6 +53,7 @@ extern leaf_engine_status_t leafabi_stream_last_error(
     size_t* written);
 extern size_t leafabi_stream_output_size(void* instance, leaf_stream_side_t side);
 extern size_t leafabi_stream_output_batch(void* instance, leaf_stream_side_t side);
+extern leaf_engine_status_t leafabi_stream_reopen(void* instance, EngineCreateArgs* args);
 
 extern void* leafabi_datagram_create(int slot, EngineCreateArgs* args);
 extern void leafabi_datagram_destroy(void* instance);
@@ -107,6 +108,7 @@ void leafabi_descriptor_configure(
     const char* version,
     int has_stream,
     leaf_stream_connect_type_t connect_type,
+    int reuses_connections,
     int has_datagram,
     leaf_datagram_transport_type_t transport_type);
 

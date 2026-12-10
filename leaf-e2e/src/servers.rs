@@ -415,6 +415,11 @@ impl RecordRelay {
         self.addr
     }
 
+    /// How many connections have come through.
+    pub fn connections(&self) -> usize {
+        self.connections.lock().unwrap().len()
+    }
+
     /// The client's application data record lengths on connection `index`.
     pub fn records(&self, index: usize) -> Vec<usize> {
         self.connections

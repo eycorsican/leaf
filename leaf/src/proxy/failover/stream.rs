@@ -164,12 +164,10 @@ impl OutboundStreamHandler for Handler {
                     a.tag()
                 );
                 // TODO Remove the entry immediately if timeout or fail?
-                // A failure here, connecting included, falls through to the
-                // other actors rather than failing the request.
-                if let Ok(Ok(v)) = timeout(Duration::from_secs(self.fail_timeout as u64), async {
-                    let stream = connect_stream_outbound(sess, self.dns_client.clone(), a).await?;
-                    a.stream()?.handle(sess, None, stream).await
-                })
+                if let Ok(Ok(v)) = timeout(
+                    Duration::from_secs(self.fail_timeout as u64),
+                    open_stream_outbound(sess, self.dns_client.clone(), a),
+                )
                 .await
                 {
                     return Ok(v);
@@ -189,13 +187,7 @@ impl OutboundStreamHandler for Handler {
                 a.tag()
             );
             return crate::proxy::bounded_handshake(async {
-                a.stream()?
-                    .handle(
-                        sess,
-                        None,
-                        connect_stream_outbound(sess, self.dns_client.clone(), a).await?,
-                    )
-                    .await
+                open_stream_outbound(sess, self.dns_client.clone(), a).await
             })
             .await;
         }
@@ -215,15 +207,8 @@ impl OutboundStreamHandler for Handler {
                 a.tag()
             );
 
-            let try_outbound = async move {
-                a.stream()?
-                    .handle(
-                        sess,
-                        None,
-                        connect_stream_outbound(sess, self.dns_client.clone(), a).await?,
-                    )
-                    .await
-            };
+            let try_outbound =
+                async move { open_stream_outbound(sess, self.dns_client.clone(), a).await };
 
             match timeout(Duration::from_secs(self.fail_timeout as u64), try_outbound).await {
                 Ok(t) => match t {
@@ -269,13 +254,7 @@ impl OutboundStreamHandler for Handler {
                 a.tag()
             );
             return crate::proxy::bounded_handshake(async {
-                a.stream()?
-                    .handle(
-                        sess,
-                        None,
-                        connect_stream_outbound(sess, self.dns_client.clone(), a).await?,
-                    )
-                    .await
+                open_stream_outbound(sess, self.dns_client.clone(), a).await
             })
             .await;
         }

@@ -127,8 +127,19 @@ pub fn scenarios() -> Vec<Scenario> {
                 behaviours::ECHO,
             ))
         }));
-        scenarios.push(case(id("server-padding-scheme"), &needs, &[], move || {
-            boxed(anytls_server_padding_scheme(server))
+        // The scheme shows on a session's first records, so each request has to
+        // get a session of its own.
+        scenarios.push(
+            case(id("server-padding-scheme"), &needs, &[], move || {
+                boxed(anytls_server_padding_scheme(server))
+            })
+            .env("PLUGIN_IDLE_CONNECTIONS", "0"),
+        );
+        scenarios.push(case(id("session-reuse"), &needs, &[], move || {
+            boxed(anytls_session_reuse(server))
+        }));
+        scenarios.push(case(id("network-change"), &needs, &[], move || {
+            boxed(anytls_network_change(server))
         }));
         scenarios.push(case(id("wrong-password"), &needs, &[], move || {
             boxed(anytls_wrong_password(server))
@@ -510,6 +521,85 @@ async fn anytls_server_padding_scheme(server: AnytlsServer) -> Result<()> {
         );
     }
     running.shutdown().await
+}
+
+/// Requests that follow one another share a session, as they do with the
+/// reference client: counted as TCP connections between leaf and the server.
+async fn anytls_session_reuse(server: AnytlsServer) -> Result<()> {
+    const REQUESTS: usize = 20;
+    let running = deploy_anytls(
+        Anytls {
+            server,
+            fingerprint: None,
+            scheme: None,
+        },
+        PASSWORD,
+        true,
+    )
+    .await?;
+    let net = running.net();
+    for index in 0..REQUESTS {
+        if let Err(err) = echo_once(net, format!("request {}", index).as_bytes()).await {
+            let logs = running.server_logs();
+            let _ = running.shutdown().await;
+            return Err(err).with_context(|| format!("request {}; server:\n{}", index, logs));
+        }
+        // For leaf to notice that the client has gone, which is when the
+        // connection is free again.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let connections = running
+        ._relay
+        .as_ref()
+        .expect("deployed with a relay")
+        .connections();
+    running.shutdown().await?;
+    // One, unless a loaded machine was slower than that a time or two.
+    ensure!(
+        (1..=REQUESTS / 4).contains(&connections),
+        "{} requests one after another took {} connections",
+        REQUESTS,
+        connections
+    );
+    Ok(())
+}
+
+/// After the device moves to another network, the idle sessions made on the old
+/// one are not used again: the next request makes a connection of its own.
+async fn anytls_network_change(server: AnytlsServer) -> Result<()> {
+    let running = deploy_anytls(
+        Anytls {
+            server,
+            fingerprint: None,
+            scheme: None,
+        },
+        PASSWORD,
+        true,
+    )
+    .await?;
+    let net = running.net();
+    let connections = || running._relay.as_ref().map_or(0, RecordRelay::connections);
+    let settle = || tokio::time::sleep(Duration::from_millis(100));
+
+    let mut counts = Vec::new();
+    for payload in [&b"makes a session"[..], b"uses it again"] {
+        echo_once(net, payload).await?;
+        settle().await;
+        counts.push(connections());
+    }
+    running.deployment.network_changed()?;
+    for payload in [&b"makes another"[..], b"uses that"] {
+        echo_once(net, payload).await?;
+        settle().await;
+        counts.push(connections());
+    }
+    running.shutdown().await?;
+    ensure!(
+        counts == [1, 1, 2, 2],
+        "connections after each request were {:?}, want [1, 1, 2, 2]",
+        counts
+    );
+    Ok(())
 }
 
 async fn anytls_wrong_password(server: AnytlsServer) -> Result<()> {

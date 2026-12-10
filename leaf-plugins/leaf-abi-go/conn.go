@@ -31,6 +31,7 @@ type ConnEngine struct {
 	inner *memConn
 
 	handshake func(net.Conn) error
+	reuse     *ConnReuse
 	readChunk int
 	maxAppIn  int
 
@@ -53,6 +54,19 @@ type ConnEngine struct {
 	writeDone       bool
 	transportClosed bool
 	fatal           error
+
+	// wakePending is set when the host has been woken and has not yet read
+	// the state. Until it does, another wake would only repeat the call across
+	// the boundary: the host reads everything that changed when it polls.
+	wakePending bool
+
+	// streamOver is set, on an engine that reuses its connection, once the
+	// peer has ended the stream. Nothing can be sent on it any more, so the
+	// write loop stops and further application input is dropped.
+	streamOver bool
+	// destroyed tells a transport closed by Destroy from one the wrapped conn
+	// closed itself.
+	destroyed bool
 }
 
 // Handshaker is implemented by conns that have a handshake to finish before
@@ -88,6 +102,12 @@ type ConnEngineConfig struct {
 	// straight away.
 	Handshake func(outer net.Conn) error
 
+	// Reuse, if set, has the engine carry one stream after another on its
+	// connection: it reports StateReusable at the end of each, and Reopen
+	// starts the next. Set it only when CreateArgs.HostReuses, in a plugin
+	// that sets StreamEngineSpec.ReusesConnections.
+	Reuse *ConnReuse
+
 	// ReadChunk is how much is read from the wrapped conn at a time.
 	// Defaults to 4096.
 	ReadChunk int
@@ -101,6 +121,27 @@ type ConnEngineConfig struct {
 	AppOutputSize int
 	NetOutputSize int
 	OutputBatch   int
+}
+
+// ConnReuse is how a ConnEngine gets from one stream to the next.
+//
+// The wrapped conn is then one stream, and what it runs on -- a session over
+// the conn Wrap was given -- outlives it. Closing the wrapped conn must end the
+// stream towards the peer and unblock its Read, and leave the session up. Its
+// Read returns io.EOF when the peer has ended the stream, and any other error
+// when the session has failed; its Write returns net.ErrClosed once the peer
+// has ended the stream. It has no half close, so it must not implement
+// CloseWriter.
+type ConnReuse struct {
+	// Alive reports whether the session can carry another stream. Called with
+	// the engine locked, so it must be quick and must not touch the conn.
+	Alive func() bool
+	// Next returns the conn for another stream, which then gets a handshake of
+	// its own as the first did. It runs on the host's thread, so anything that
+	// waits belongs in that handshake.
+	Next func(CreateArgs) (net.Conn, error)
+	// Release ends the session, when the engine is destroyed.
+	Release func()
 }
 
 const (
@@ -117,9 +158,13 @@ func NewConnEngine(cfg ConnEngineConfig) (*ConnEngine, error) {
 	if cfg.Wrap == nil {
 		return nil, Errorf(StatusInvalidArgument, "ConnEngineConfig.Wrap must not be nil")
 	}
+	if r := cfg.Reuse; r != nil && (r.Alive == nil || r.Next == nil || r.Release == nil) {
+		return nil, Errorf(StatusInvalidArgument, "ConnReuse needs Alive, Next and Release")
+	}
 	e := &ConnEngine{
 		host:      cfg.Host,
 		handshake: cfg.Handshake,
+		reuse:     cfg.Reuse,
 		readChunk: cfg.ReadChunk,
 		maxAppIn:  cfg.MaxPendingAppInput,
 		appHint:   cfg.AppOutputSize,
@@ -151,19 +196,59 @@ func NewConnEngine(cfg ConnEngineConfig) (*ConnEngine, error) {
 	if outer == nil {
 		return nil, Errorf(StatusPluginFailure, "ConnEngineConfig.Wrap returned no conn")
 	}
-	e.outer = outer
-	if e.handshake == nil {
-		if h, ok := outer.(Handshaker); ok {
-			e.handshake = func(net.Conn) error { return h.Handshake() }
-		}
+	if _, ok := outer.(CloseWriter); ok && e.reuse != nil {
+		return nil, Errorf(StatusInvalidArgument, "a conn with a half close cannot be reused")
 	}
+	e.outer = outer
+	e.start()
+	return e, nil
+}
 
+// start runs the goroutines for the stream e.outer is.
+func (e *ConnEngine) start() {
 	e.wg.Add(1)
 	go func() {
 		defer e.wg.Done()
 		e.run()
 	}()
-	return e, nil
+}
+
+// Reopen implements Reopener for an engine with ConnEngineConfig.Reuse.
+func (e *ConnEngine) Reopen(args CreateArgs) error {
+	e.mu.Lock()
+	reusable := e.reusableLocked()
+	e.mu.Unlock()
+	if !reusable {
+		return Errorf(StatusPluginFailure, "the connection cannot carry another stream")
+	}
+	outer, err := e.reuse.Next(args)
+	if err != nil {
+		return err
+	}
+	if outer == nil {
+		return Errorf(StatusPluginFailure, "ConnReuse.Next returned no conn")
+	}
+	// Both loops of the last stream are done, or it would not be reusable, so
+	// nothing else is looking at these.
+	e.mu.Lock()
+	e.outer = outer
+	e.appIn.Reset()
+	e.appOut.Reset()
+	e.handshakeDone = false
+	e.closedAppIn = false
+	e.peerClosed = false
+	e.readDone = false
+	e.writeDone = false
+	e.streamOver = false
+	e.mu.Unlock()
+	e.start()
+	return nil
+}
+
+// reusableLocked reports whether the stream is over and another can follow it.
+func (e *ConnEngine) reusableLocked() bool {
+	return e.reuse != nil && e.readDone && e.writeDone && e.fatal == nil &&
+		!e.transportClosed && !e.closedNetIn && e.reuse.Alive()
 }
 
 // Conn is the wrapped conn, for a plugin that needs to look at it once the
@@ -175,9 +260,15 @@ func (e *ConnEngine) Conn() net.Conn { return e.outer }
 func (e *ConnEngine) PollState() StateFlags {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	// The host is reading the state, so anything that changes from here on
+	// has to wake it again.
+	e.wakePending = false
 
 	var flags StateFlags
-	if e.fatal != nil {
+	// The host gives up as soon as it sees the flag. An engine that reuses its
+	// connection can lose the session right after a stream ended on it, so
+	// there the application gets what was decoded before the failure first.
+	if e.fatal != nil && (e.reuse == nil || e.appOut.Len() == 0) {
 		flags |= StateFatal
 	}
 	if e.handshakeDone {
@@ -246,7 +337,12 @@ func (e *ConnEngine) PollState() StateFlags {
 	// half-closed at once that way, with the rest of its handshake. So the
 	// host is told to hold the socket open until the loop is done, which wakes
 	// it.
-	appClosePending := e.fatal == nil && !e.transportClosed && e.closedAppIn && !e.writeDone
+	//
+	// An engine that reuses its connection waits for the read loop as well,
+	// which the close has ended too: it is reusable only then, and the host
+	// would shut the socket down in between.
+	closeDone := e.writeDone && (e.reuse == nil || e.readDone)
+	appClosePending := e.fatal == nil && !e.transportClosed && e.closedAppIn && !closeDone
 	if appClosePending {
 		flags |= StateAppClosePending
 	}
@@ -258,6 +354,9 @@ func (e *ConnEngine) PollState() StateFlags {
 	// waiting on, which the read side's own rule above covers.
 	if appClosePending && e.handshakeDone && e.closedNetIn && e.netOut.Len() == 0 {
 		flags |= StateBlocked
+	}
+	if e.reusableLocked() {
+		flags |= StateReusable
 	}
 	return flags
 }
@@ -271,6 +370,9 @@ func (e *ConnEngine) Push(side Side, input []byte) (int, error) {
 		if e.closedAppIn {
 			return 0, Errorf(StatusPluginFailure, "push(app) after the application side was closed")
 		}
+		if e.streamOver {
+			return len(input), nil
+		}
 		room := e.maxAppIn - e.appIn.Len()
 		if room <= 0 {
 			// Backpressure: the host keeps the bytes and offers them again.
@@ -279,13 +381,13 @@ func (e *ConnEngine) Push(side Side, input []byte) (int, error) {
 		n := min(room, len(input))
 		if n > 0 {
 			_, _ = e.appIn.Write(input[:n])
-			e.notifyLocked()
+			e.signalLocked()
 		}
 		return n, nil
 	case SideNet:
 		if len(input) > 0 {
 			_, _ = e.netIn.Write(input)
-			e.notifyLocked()
+			e.signalLocked()
 		}
 		return len(input), nil
 	default:
@@ -324,17 +426,21 @@ func (e *ConnEngine) Close(flags CloseFlags) error {
 	if flags.Has(CloseNet) {
 		e.closedNetIn = true
 	}
-	e.notifyLocked()
+	e.signalLocked()
 	return nil
 }
 
 func (e *ConnEngine) Destroy() {
 	e.mu.Lock()
+	e.destroyed = true
 	e.transportClosed = true
 	e.notifyLocked()
 	e.mu.Unlock()
 
 	_ = e.outer.Close()
+	if e.reuse != nil {
+		e.reuse.Release()
+	}
 	// The ABI lets destroy block, and only destroy: nothing here may still be
 	// running once it returns.
 	e.wg.Wait()
@@ -356,10 +462,25 @@ func (e *ConnEngine) SuggestOutputBatch(Side) int { return e.batchHint }
 // --- the goroutines --------------------------------------------------------
 
 // notifyLocked wakes both the engine's goroutines and the host. Called with
-// e.mu held wherever host-visible state changes.
+// e.mu held wherever the goroutines change host-visible state.
+//
+// A wake is a call across the boundary and a task scheduled on the host's
+// side, so it is made once per look the host takes: after one, the next is
+// made only once the host has read the state again. The host wakes both its
+// directions on every wake, so one is enough for whichever is waiting.
 func (e *ConnEngine) notifyLocked() {
 	e.cond.Broadcast()
-	e.host.Wake()
+	if !e.wakePending {
+		e.wakePending = true
+		e.host.Wake()
+	}
+}
+
+// signalLocked wakes the engine's goroutines only. For changes the host made
+// itself -- a push, a close -- in a call it is still in: it reads the state
+// again before it waits, so waking it would only schedule it once more.
+func (e *ConnEngine) signalLocked() {
+	e.cond.Broadcast()
 }
 
 func (e *ConnEngine) setFatalLocked(err error) {
@@ -371,6 +492,22 @@ func (e *ConnEngine) setFatalLocked(err error) {
 	e.notifyLocked()
 }
 
+// writeFailedLocked deals with an error from the wrapped conn's Write.
+func (e *ConnEngine) writeFailedLocked(err error) {
+	if e.reuse != nil && errors.Is(err, net.ErrClosed) {
+		// The peer ended the stream, or the session went. The read loop is
+		// about to find out which, and may have the last of the peer's bytes
+		// to deliver first.
+		e.streamOver = true
+		e.appIn.Reset()
+		e.cond.Broadcast()
+		return
+	}
+	if !e.destroyed {
+		e.setFatalLocked(err)
+	}
+}
+
 func (e *ConnEngine) run() {
 	// However the read side ends -- the peer's end, a failure, a failed
 	// handshake -- the host may be waiting on it; see PollState.
@@ -380,10 +517,18 @@ func (e *ConnEngine) run() {
 		e.notifyLocked()
 		e.mu.Unlock()
 	}()
-	if e.handshake != nil {
-		if err := e.handshake(e.outer); err != nil {
+	handshake := e.handshake
+	if handshake == nil {
+		if h, ok := e.outer.(Handshaker); ok {
+			handshake = func(net.Conn) error { return h.Handshake() }
+		}
+	}
+	if handshake != nil {
+		if err := handshake(e.outer); err != nil {
 			e.mu.Lock()
-			if !e.transportClosed {
+			// On a reused connection the session can have closed the transport
+			// itself, and the host has to hear that the stream never opened.
+			if !e.transportClosed || (e.reuse != nil && !e.destroyed) {
 				e.setFatalLocked(err)
 			}
 			e.mu.Unlock()
@@ -411,10 +556,17 @@ func (e *ConnEngine) run() {
 func (e *ConnEngine) writeLoop() {
 	for {
 		e.mu.Lock()
-		for e.appIn.Len() == 0 && !e.closedAppIn && e.fatal == nil && !e.transportClosed {
+		for e.appIn.Len() == 0 && !e.closedAppIn && !e.streamOver && e.fatal == nil && !e.transportClosed {
 			e.cond.Wait()
 		}
 		if e.fatal != nil || e.transportClosed {
+			e.mu.Unlock()
+			return
+		}
+		if e.streamOver {
+			e.appIn.Reset()
+			e.writeDone = true
+			e.notifyLocked()
 			e.mu.Unlock()
 			return
 		}
@@ -455,17 +607,18 @@ func (e *ConnEngine) writeLoop() {
 		e.mu.Unlock()
 
 		n, err := e.outer.Write(data)
+		e.mu.Lock()
 		if n < len(data) {
-			e.mu.Lock()
 			prependBuffer(&e.appIn, data[n:])
-			e.mu.Unlock()
 		}
 		if err != nil {
-			e.mu.Lock()
-			e.setFatalLocked(err)
-			e.mu.Unlock()
-			return
+			e.writeFailedLocked(err)
+			if !e.streamOver {
+				e.mu.Unlock()
+				return
+			}
 		}
+		e.mu.Unlock()
 	}
 }
 
@@ -483,11 +636,18 @@ func (e *ConnEngine) readLoop() {
 			e.mu.Lock()
 			if errors.Is(err, io.EOF) {
 				e.peerClosed = true
-			} else if !e.closedNetIn && !e.closedAppIn && !e.transportClosed {
+				e.streamOver = e.reuse != nil
+			} else if !e.closedNetIn && !e.closedAppIn &&
+				(!e.transportClosed || (e.reuse != nil && !e.destroyed)) {
 				e.setFatalLocked(err)
 			}
 			e.notifyLocked()
 			e.mu.Unlock()
+			if e.reuse != nil {
+				// Over either way. Closing it is how the conn lets go of what
+				// it holds for this stream.
+				_ = e.outer.Close()
+			}
 			return
 		}
 	}

@@ -91,6 +91,11 @@ pub struct Deployment {
 }
 
 impl Deployment {
+    /// Tells every node that the device moved to another network.
+    pub fn network_changed(&self) -> Result<()> {
+        self.nodes.iter().try_for_each(LeafNode::network_changed)
+    }
+
     pub fn new(net: Net, nodes: Vec<LeafNode>, origins: Vec<Origin>) -> Self {
         Self {
             net,

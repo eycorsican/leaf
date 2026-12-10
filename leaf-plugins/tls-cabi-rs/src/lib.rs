@@ -232,6 +232,7 @@ pub static LEAF_STREAM_ENGINE_PLUGIN: StreamEnginePlugin = StreamEnginePlugin {
     get_last_error: Some(get_last_error),
     suggest_output_size: Some(suggest_output_size),
     suggest_output_batch: Some(suggest_output_batch),
+    reopen: None,
 };
 
 #[no_mangle]

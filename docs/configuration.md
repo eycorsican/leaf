@@ -807,6 +807,8 @@ loopback.
 | `TCP_DOWNLINK_TIMEOUT` | Seconds to keep receiving after the local side closed | `10` |
 | `TCP_FIRST_PAYLOAD_WAIT` | Whether shadowsocks, trojan and plugin proxy outbounds wait up to 10 ms for the application's first bytes, so the request header and the data go out together. `false` sends the header at once; the end-to-end suite runs with it off | `true` |
 | `PLUGIN_APP_CLOSE_TIMEOUT` | Seconds a plugin stream engine may go without progress while it finishes sending after the local side closed: a handshake still under way, input not yet encoded. The connection fails after that. `0` for no limit | `30` |
+| `PLUGIN_IDLE_CONNECTIONS` | Idle connections a plugin outbound keeps for later sessions, when its protocol can reuse them, as AnyTLS can. `0` keeps none | `32` (iOS `8`) |
+| `PLUGIN_IDLE_TIMEOUT` | Seconds an idle connection is kept. `0` keeps none. An app that calls `leaf_network_changed` when the device changes networks has them closed then | `30` |
 | `TCP_INBOUND_ABORT_ON_CLOSE` | *Flexible.* Reset rather than close inbound sockets | `false` |
 | `WS_HALF_CLOSE` | *Flexible.* Signal half-close over WebSocket with a Close frame; only safe between leaf nodes | `false` |
 | `UDP_SESSION_TIMEOUT` | Seconds before an idle UDP session ends | `30` |

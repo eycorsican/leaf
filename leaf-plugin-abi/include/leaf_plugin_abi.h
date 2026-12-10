@@ -43,8 +43,9 @@
  * trailing fields exist from each struct's `size` field, not from this number. */
 #define LEAF_PLUGIN_ABI_MAJOR 2
 /* 1 added PluginDescriptor::flags.
- * 2 added LEAF_STREAM_ENGINE_STATE_APP_CLOSE_PENDING. */
-#define LEAF_PLUGIN_ABI_MINOR 2
+ * 2 added LEAF_STREAM_ENGINE_STATE_APP_CLOSE_PENDING.
+ * 3 added LEAF_STREAM_ENGINE_STATE_REUSABLE and StreamEnginePlugin.reopen. */
+#define LEAF_PLUGIN_ABI_MINOR 3
 /* Status codes. Every entry that returns leaf_engine_status_t returns OK or one
  * of the negative values, with detail left for get_last_error.
  *
@@ -145,6 +146,16 @@
  * ignores the bit and shuts the sending side down at once, which is what every
  * host did before minor 2. */
 #define LEAF_STREAM_ENGINE_STATE_APP_CLOSE_PENDING (1U << 9)
+/* The stream is over in both directions and the connection under it is not:
+ * `reopen` can start another on it. Set it once nothing more will be decoded
+ * for the application and whatever ends the stream towards the peer is ready
+ * to pull; an engine reporting APP_CLOSE_PENDING goes on doing so until then.
+ * The host reports end of stream to the application once it has had the last
+ * of the output, and may keep the connection, driving the engine meanwhile so
+ * that it can answer a keepalive. Clearing the flag says the connection is no
+ * use any more. A host older than minor 3 ignores it, so against one (see
+ * host_abi_minor) an engine should end the connection with the stream. */
+#define LEAF_STREAM_ENGINE_STATE_REUSABLE (1U << 10)
 /* Passed to close: APP means the application has finished writing, so the
  * engine should emit whatever its protocol uses to say so -- once anything it
  * still holds has gone out ahead of it, which is what
@@ -315,6 +326,14 @@ typedef struct StreamEnginePlugin {
      * efficiency rather than memory. */
     size_t (*suggest_output_size)(void* instance, leaf_stream_side_t side);
     size_t (*suggest_output_batch)(void* instance, leaf_stream_side_t side);
+    /* Optional, since minor 3; NULL for an engine whose connections carry one
+     * stream each. Starts another stream on an instance that reports
+     * LEAF_STREAM_ENGINE_STATE_REUSABLE, as if it had just been created with
+     * these arguments: only `destination` differs, and the callbacks and
+     * host_ctx are the ones the instance already has. The flag must be clear
+     * when this returns. Must not block. On any status but OK the host destroys
+     * the instance and connects afresh. */
+    leaf_engine_status_t (*reopen)(void* instance, const EngineCreateArgs* args);
 } StreamEnginePlugin;
 
 /* A datagram engine instance is a packet codec: one datagram and its address in,

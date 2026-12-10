@@ -84,6 +84,12 @@ lazy_static! {
     pub static ref DATAGRAM_BUFFER_SIZE: usize = {
         get_env_var_or("DATAGRAM_BUFFER_SIZE", 2)
     };
+
+    /// How many idle connections a plugin outbound keeps for later sessions,
+    /// when its protocol can reuse them. `0` keeps none.
+    pub static ref PLUGIN_IDLE_CONNECTIONS: usize = {
+        get_env_var_or("PLUGIN_IDLE_CONNECTIONS", 8)
+    };
 }
 
 #[cfg(not(target_os = "ios"))]
@@ -121,6 +127,12 @@ lazy_static! {
     /// datagram there is, so nothing is truncated.
     pub static ref DATAGRAM_BUFFER_SIZE: usize = {
         get_env_var_or("DATAGRAM_BUFFER_SIZE", 64)
+    };
+
+    /// How many idle connections a plugin outbound keeps for later sessions,
+    /// when its protocol can reuse them. `0` keeps none.
+    pub static ref PLUGIN_IDLE_CONNECTIONS: usize = {
+        get_env_var_or("PLUGIN_IDLE_CONNECTIONS", 32)
     };
 }
 
@@ -230,6 +242,11 @@ lazy_static! {
     /// encoding what the application wrote last. `0` for no limit.
     pub static ref PLUGIN_APP_CLOSE_TIMEOUT: u64 = {
         get_env_var_or("PLUGIN_APP_CLOSE_TIMEOUT", 30)
+    };
+
+    /// Seconds a plugin outbound keeps an idle connection. `0` keeps none.
+    pub static ref PLUGIN_IDLE_TIMEOUT: u64 = {
+        get_env_var_or("PLUGIN_IDLE_TIMEOUT", 30)
     };
 
     /// Whether to abort inbound TCP connections instead of closing them

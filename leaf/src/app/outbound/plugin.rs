@@ -46,6 +46,9 @@
 //! `MAX_BUFFERED_APP_OUTPUT` of decoded output and `MAX_NET_FLUSH_PER_POLL` on
 //! its way to the socket, per connection.
 //!
+//! A protocol that can carry one stream after another on a connection keeps it
+//! between sessions, along with the engine instance: see [`reuse`].
+//!
 //! Before any of that, the file itself has to be one the operator can vouch
 //! for: the path is resolved rather than searched for, a library anyone on the
 //! host can rewrite is refused, and an outbound may pin the digest it expects,
@@ -98,11 +101,16 @@ pub use leaf_plugin_abi::*;
 
 /// The host state an engine instance reaches through `host_ctx`.
 ///
+mod reuse;
+pub(crate) use reuse::network_changed;
+
 /// The engine never holds this directly. It holds the id of a
 /// [`PluginInstanceHandle`], which the callbacks resolve through
 /// [`PLUGIN_INSTANCES`]; see there for why.
 struct PluginInstanceContext {
-    span: tracing::Span,
+    /// The session the instance is serving, which changes when its connection
+    /// is reused.
+    span: RwLock<tracing::Span>,
     plugin: String,
     /// Woken by an engine that reported `STREAM_ENGINE_STATE_BLOCKED`.
     ///
@@ -111,6 +119,19 @@ struct PluginInstanceContext {
     /// registered first.
     read_waker: futures::task::AtomicWaker,
     write_waker: futures::task::AtomicWaker,
+}
+
+impl PluginInstanceContext {
+    fn span(&self) -> tracing::Span {
+        self.span
+            .read()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
+    }
+
+    fn set_span(&self, span: tracing::Span) {
+        *self.span.write().unwrap_or_else(|err| err.into_inner()) = span;
+    }
 }
 
 /// Every live instance context, keyed by the id its engine was given.
@@ -255,6 +276,16 @@ struct LoadedPlugin {
 pub trait ExternalOutboundStreamHandler: Send + Sync + Unpin {
     fn connect_addr(&self) -> Option<OutboundConnect>;
 
+    /// See [`OutboundStreamHandler::reuses_connections`].
+    fn reuses_connections(&self) -> bool {
+        false
+    }
+
+    /// A stream for `sess` on a connection kept from an earlier session.
+    fn reuse(&self, _sess: &Session) -> Option<AnyStream> {
+        None
+    }
+
     fn handle<'a>(
         &'a self,
         sess: &'a Session,
@@ -384,6 +415,7 @@ struct EngineOutboundStreamHandler {
     engine: Arc<StreamEnginePlugin>,
     connect_addr: OutboundConnect,
     engine_args: String,
+    idle: Arc<reuse::IdleConnections>,
 }
 
 struct EngineOutboundDatagramHandler {
@@ -429,6 +461,13 @@ struct EngineStream {
     /// The deadline for the current stretch without progress. Dropped whenever
     /// something moves, and armed again the next time the wait parks.
     app_close_deadline: Option<Pin<Box<tokio::time::Sleep>>>,
+    /// What the engine last reported.
+    last_flags: u32,
+    /// Leave the socket open at the end of a stream the engine can follow with
+    /// another. Set for a connection that is kept; see [`reuse`].
+    keep_socket_open: bool,
+    /// The socket's sending side has been shut down.
+    socket_shut: bool,
 }
 
 struct EngineDatagram {
@@ -628,6 +667,7 @@ impl ExternalOutboundStreamHandler for EngineOutboundStreamHandler {
     ) -> BorrowingFfiFuture<'a, io::Result<AnyStream>> {
         BorrowingFfiFuture::new(async move {
             let stream = stream.ok_or_else(|| io::Error::other("invalid input"))?;
+            let epoch = self.idle.epoch();
             let (
                 engine_args,
                 destination_data,
@@ -665,14 +705,44 @@ impl ExternalOutboundStreamHandler for EngineOutboundStreamHandler {
             // Paired with the line Drop writes once destroy_instance has
             // returned, so a log shows whether every instance was torn down.
             trace!(plugin = %self.plugin.metadata.name, "stream engine instance created");
-            Ok(Box::new(EngineStream::new(
+            let stream = Box::new(EngineStream::new(
                 stream,
                 Arc::clone(&self.engine),
                 instance,
                 log_context,
                 self.plugin.lib.clone(),
-            )) as AnyStream)
+            ));
+            if sess.keep_conn && self.reuses_connections() {
+                return Ok(Box::new(reuse::KeptStream::new(stream, &self.idle, epoch)) as AnyStream);
+            }
+            Ok(stream as AnyStream)
         })
+    }
+
+    fn reuses_connections(&self) -> bool {
+        // A connection to the proxy server will do for any session. One made
+        // straight to a destination, or on top of another outbound, will not.
+        matches!(self.connect_addr, OutboundConnect::Proxy(..))
+            && self.engine.reopen.is_some()
+            && self.idle.enabled()
+    }
+
+    fn reuse(&self, sess: &Session) -> Option<AnyStream> {
+        while let Some((mut conn, epoch)) = self.idle.take() {
+            match conn.reopen(sess, &self.engine_args) {
+                Ok(()) => {
+                    debug!(plugin = %self.plugin.metadata.name, "reusing a connection");
+                    return Some(Box::new(reuse::KeptStream::new(conn, &self.idle, epoch)));
+                }
+                Err(err) => {
+                    debug!(
+                        plugin = %self.plugin.metadata.name,
+                        "a kept connection could not be reused: {}", err
+                    );
+                }
+            }
+        }
+        None
     }
 }
 
@@ -816,7 +886,16 @@ impl EngineStream {
                 secs => Some(std::time::Duration::from_secs(secs)),
             },
             app_close_deadline: None,
+            last_flags: 0,
+            keep_socket_open: false,
+            socket_shut: false,
         }
+    }
+
+    /// Whether `flags` say the stream has ended with its connection still fit
+    /// for another. Only an engine with a `reopen` can mean that by the bit.
+    fn stream_is_over(&self, flags: u32) -> bool {
+        self.engine.reopen.is_some() && (flags & STREAM_ENGINE_STATE_REUSABLE) != 0
     }
 
     fn call_poll_state(&mut self) -> io::Result<u32> {
@@ -833,6 +912,7 @@ impl EngineStream {
         if (flags & STREAM_ENGINE_STATE_FATAL) != 0 {
             return Err(io::Error::other("stream engine entered fatal state"));
         }
+        self.last_flags = flags;
         Ok(flags)
     }
 
@@ -1325,6 +1405,15 @@ impl AsyncRead for EngineStream {
             }
 
             let flags = self.call_poll_state()?;
+            if self.stream_is_over(flags) {
+                // The end of the stream without the end of the connection.
+                // Whatever the engine decoded before it comes first.
+                if (flags & STREAM_ENGINE_STATE_HAS_APP_OUTPUT) != 0 && self.drain_app_output()? > 0
+                {
+                    continue;
+                }
+                return Poll::Ready(Ok(()));
+            }
             if (flags & STREAM_ENGINE_STATE_BLOCKED) != 0 {
                 return Poll::Pending;
             }
@@ -1381,6 +1470,14 @@ impl AsyncWrite for EngineStream {
         loop {
             // Draining first is what usually frees room inside the engine.
             let flushed = std::task::ready!(self.poll_flush_net(cx))?;
+
+            // The peer ended the stream while the application was still
+            // writing. There is nowhere for this to go, and failing the write
+            // could cost the reader what it has not read yet, so it is dropped
+            // the way a socket takes what its peer will never read.
+            if self.stream_is_over(self.last_flags) {
+                return Poll::Ready(Ok(buf.len()));
+            }
 
             let consumed = self.push_app_input(buf)?;
             if consumed > 0 {
@@ -1461,6 +1558,10 @@ impl AsyncWrite for EngineStream {
             self.app_close_sent = true;
         }
         std::task::ready!(self.poll_finish_app_close(cx))?;
+        if self.keep_socket_open && !self.socket_shut && self.stream_is_over(self.last_flags) {
+            return Poll::Ready(Ok(()));
+        }
+        self.socket_shut = true;
         Pin::new(&mut self.stream).poll_shutdown(cx)
     }
 }
@@ -2186,6 +2287,11 @@ impl ExternalHandlers {
                         engine: Arc::clone(engine),
                         connect_addr,
                         engine_args: engine_args.clone(),
+                        idle: reuse::IdleConnections::new(
+                            *crate::option::PLUGIN_IDLE_CONNECTIONS,
+                            std::time::Duration::from_secs(*crate::option::PLUGIN_IDLE_TIMEOUT),
+                        )
+                        .registered(),
                     }),
                     _lib: plugin.lib.clone(),
                 },
@@ -2268,6 +2374,25 @@ pub struct ExternalOutboundStreamHandlerProxy(pub AnyExternalOutboundStreamHandl
 impl OutboundStreamHandler for ExternalOutboundStreamHandlerProxy {
     fn connect_addr(&self) -> OutboundConnect {
         self.0.connect_addr().unwrap_or(OutboundConnect::Unknown)
+    }
+
+    fn reuses_connections(&self) -> bool {
+        self.0.reuses_connections()
+    }
+
+    async fn reuse<'a>(
+        &'a self,
+        sess: &'a Session,
+        lhs: Option<&mut AnyStream>,
+    ) -> io::Result<Option<AnyStream>> {
+        let Some(mut stream) = self.0.reuse(sess) else {
+            return Ok(None);
+        };
+        let payload = peek_tcp_one_off(lhs).await;
+        if !payload.is_empty() {
+            stream.write_all(&payload).await?;
+        }
+        Ok(Some(stream))
     }
 
     async fn handle<'a>(
@@ -2504,6 +2629,21 @@ impl OutboundStreamHandler for PendingStreamHandler {
             .stream()
             .map(|h| h.bounds_own_handshake())
             .unwrap_or(false)
+    }
+
+    fn reuses_connections(&self) -> bool {
+        self.0
+            .stream()
+            .map(|h| h.reuses_connections())
+            .unwrap_or(false)
+    }
+
+    async fn reuse<'a>(
+        &'a self,
+        sess: &'a Session,
+        lhs: Option<&mut AnyStream>,
+    ) -> io::Result<Option<AnyStream>> {
+        self.0.stream()?.reuse(sess, lhs).await
     }
 
     async fn handle<'a>(
@@ -3413,6 +3553,32 @@ pub fn plugin_address_to_socks_addr(
     }
 }
 
+/// The callbacks of one engine instance.
+fn host_callbacks_for(instance: &PluginInstanceHandle) -> HostCallbacks {
+    HostCallbacks {
+        size: std::mem::size_of::<HostCallbacks>(),
+        log: Some(host_log_callback),
+        wake: Some(host_wake_callback),
+        host_ctx: instance.host_ctx(),
+    }
+}
+
+/// The create arguments, pointing at what they are built from.
+fn engine_create_args(
+    engine_args: &std::ffi::CStr,
+    destination: &PluginAddress,
+    host_callbacks: &HostCallbacks,
+) -> EngineCreateArgs {
+    EngineCreateArgs {
+        size: std::mem::size_of::<EngineCreateArgs>(),
+        plugin_args: engine_args.as_ptr(),
+        destination,
+        host_callbacks,
+        host_abi_major: PLUGIN_ABI_MAJOR,
+        host_abi_minor: PLUGIN_ABI_MINOR,
+    }
+}
+
 fn build_engine_create_args(
     sess: &Session,
     engine_args: &str,
@@ -3437,25 +3603,13 @@ fn build_engine_create_args(
     let (destination_data, destination) = socks_addr_to_plugin_address(&sess.destination);
     let destination = Box::new(destination);
     let log_context = PluginInstanceHandle::register(PluginInstanceContext {
-        span: sess.span(),
+        span: RwLock::new(sess.span()),
         plugin: metadata.name.clone(),
         read_waker: futures::task::AtomicWaker::new(),
         write_waker: futures::task::AtomicWaker::new(),
     });
-    let host_callbacks = Box::new(HostCallbacks {
-        size: std::mem::size_of::<HostCallbacks>(),
-        log: Some(host_log_callback),
-        wake: Some(host_wake_callback),
-        host_ctx: log_context.host_ctx(),
-    });
-    let create_args = EngineCreateArgs {
-        size: std::mem::size_of::<EngineCreateArgs>(),
-        plugin_args: engine_args.as_ptr(),
-        destination: destination.as_ref(),
-        host_callbacks: host_callbacks.as_ref(),
-        host_abi_major: PLUGIN_ABI_MAJOR,
-        host_abi_minor: PLUGIN_ABI_MINOR,
-    };
+    let host_callbacks = Box::new(host_callbacks_for(&log_context));
+    let create_args = engine_create_args(&engine_args, &destination, &host_callbacks);
     Ok((
         engine_args,
         destination_data,
@@ -3552,7 +3706,8 @@ unsafe fn host_log(
         )))
     };
     let plugin_target = plugin_target.as_str();
-    let _guard = ctx.span.enter();
+    let span = ctx.span();
+    let _guard = span.enter();
     match level {
         LOG_LEVEL_ERROR => tracing::error!(
             target: "leaf::plugin",
@@ -3770,9 +3925,10 @@ mod tests {
                 get_last_error: Some(mock_get_last_error),
                 suggest_output_size: Some(mock_suggest_output_size),
                 suggest_output_batch: Some(mock_suggest_output_batch),
+                reopen: None,
             });
             let log_context = PluginInstanceHandle::register(PluginInstanceContext {
-                span: tracing::Span::none(),
+                span: RwLock::new(tracing::Span::none()),
                 plugin: "mock".to_string(),
                 read_waker: futures::task::AtomicWaker::new(),
                 write_waker: futures::task::AtomicWaker::new(),
@@ -4807,7 +4963,7 @@ mod tests {
     #[test]
     fn a_callback_from_a_destroyed_instance_is_dropped() {
         let handle = PluginInstanceHandle::register(PluginInstanceContext {
-            span: tracing::Span::none(),
+            span: RwLock::new(tracing::Span::none()),
             plugin: "mock".to_string(),
             read_waker: futures::task::AtomicWaker::new(),
             write_waker: futures::task::AtomicWaker::new(),
@@ -4821,7 +4977,7 @@ mod tests {
         // Ids are never reused, so this stays a no-op however many instances
         // are registered after it.
         let later = PluginInstanceHandle::register(PluginInstanceContext {
-            span: tracing::Span::none(),
+            span: RwLock::new(tracing::Span::none()),
             plugin: "mock".to_string(),
             read_waker: futures::task::AtomicWaker::new(),
             write_waker: futures::task::AtomicWaker::new(),
@@ -4847,7 +5003,7 @@ mod tests {
     #[test]
     fn a_long_multibyte_log_target_is_truncated_rather_than_fatal() {
         let handle = PluginInstanceHandle::register(PluginInstanceContext {
-            span: tracing::Span::none(),
+            span: RwLock::new(tracing::Span::none()),
             plugin: "mock".to_string(),
             read_waker: futures::task::AtomicWaker::new(),
             write_waker: futures::task::AtomicWaker::new(),
@@ -5151,6 +5307,7 @@ mod tests {
         get_last_error: Some(mock_get_last_error),
         suggest_output_size: Some(mock_suggest_output_size),
         suggest_output_batch: Some(mock_suggest_output_batch),
+        reopen: None,
     };
 
     static BUILTIN_DESCRIPTOR: PluginDescriptor = PluginDescriptor {

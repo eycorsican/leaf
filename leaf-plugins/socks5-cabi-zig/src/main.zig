@@ -724,6 +724,7 @@ const stream_engine: c.StreamEnginePlugin = .{
     .get_last_error = getLastError,
     .suggest_output_size = suggestOutputSize,
     .suggest_output_batch = suggestOutputBatch,
+    .reopen = null,
 };
 
 const descriptor: c.PluginDescriptor = .{
@@ -1252,9 +1253,13 @@ test "the descriptor is what the host expects" {
         @as(u32, c.LEAF_STREAM_CONNECT_TYPE_PROXY_TCP),
         d.stream.*.connect_type,
     );
-    // Every entry is required: the host refuses a vtable with a hole in it.
+    // Every entry but `reopen` is required: the host refuses a vtable with a
+    // hole in it. A SOCKS5 connection carries one stream, so there is no
+    // `reopen` here.
+    try testing.expect(d.stream.*.reopen == null);
     inline for (comptime std.meta.fieldNames(c.StreamEnginePlugin)) |name| {
-        if (@typeInfo(@FieldType(c.StreamEnginePlugin, name)) == .optional) {
+        const optional = comptime std.mem.eql(u8, name, "reopen");
+        if (!optional and @typeInfo(@FieldType(c.StreamEnginePlugin, name)) == .optional) {
             try testing.expect(@field(d.stream.*, name) != null);
         }
     }

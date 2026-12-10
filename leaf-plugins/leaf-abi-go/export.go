@@ -271,6 +271,29 @@ func leafabi_stream_close(
 	return C.leaf_engine_status_t(StatusOK)
 }
 
+//export leafabi_stream_reopen
+func leafabi_stream_reopen(p unsafe.Pointer, args *C.EngineCreateArgs) (status C.leaf_engine_status_t) {
+	inst, _, ok := loadInstance(p)
+	defer recoverStatus(inst, &status)
+	if !ok || inst.stream == nil {
+		return C.leaf_engine_status_t(StatusInvalidArgument)
+	}
+	reopener, ok := inst.stream.(Reopener)
+	if !ok {
+		return inst.fail(Errorf(StatusUnsupported, "this engine cannot be reopened"))
+	}
+	// The host passes the callbacks the instance already has.
+	created, err := createArgsFrom(args, inst.host)
+	if err != nil {
+		return inst.fail(err)
+	}
+	if err := reopener.Reopen(created); err != nil {
+		return inst.fail(err)
+	}
+	inst.clearError()
+	return C.leaf_engine_status_t(StatusOK)
+}
+
 //export leafabi_stream_last_error
 func leafabi_stream_last_error(
 	slot C.int,

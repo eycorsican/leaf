@@ -61,6 +61,7 @@ int main(void) {
     P_OFF(StreamEnginePlugin, get_last_error);
     P_OFF(StreamEnginePlugin, suggest_output_size);
     P_OFF(StreamEnginePlugin, suggest_output_batch);
+    P_OFF(StreamEnginePlugin, reopen);
 
     P_SIZE(DatagramEnginePlugin);
     P_OFF(DatagramEnginePlugin, size);
@@ -112,6 +113,7 @@ int main(void) {
     P_CONST(LEAF_STREAM_ENGINE_STATE_FATAL);
     P_CONST(LEAF_STREAM_ENGINE_STATE_BLOCKED);
     P_CONST(LEAF_STREAM_ENGINE_STATE_APP_CLOSE_PENDING);
+    P_CONST(LEAF_STREAM_ENGINE_STATE_REUSABLE);
     P_CONST(LEAF_STREAM_ENGINE_CLOSE_APP);
     P_CONST(LEAF_STREAM_ENGINE_CLOSE_NET);
     P_CONST(LEAF_PLUGIN_FLAG_EMBEDS_RUNTIME);
@@ -220,6 +222,7 @@ fn c_header_matches_rust_definitions() {
         get_last_error,
         suggest_output_size,
         suggest_output_batch,
+        reopen,
     );
     size!(DatagramEnginePlugin);
     off!(
@@ -270,6 +273,7 @@ fn c_header_matches_rust_definitions() {
         STREAM_ENGINE_STATE_FATAL => "LEAF_STREAM_ENGINE_STATE_FATAL",
         STREAM_ENGINE_STATE_BLOCKED => "LEAF_STREAM_ENGINE_STATE_BLOCKED",
         STREAM_ENGINE_STATE_APP_CLOSE_PENDING => "LEAF_STREAM_ENGINE_STATE_APP_CLOSE_PENDING",
+        STREAM_ENGINE_STATE_REUSABLE => "LEAF_STREAM_ENGINE_STATE_REUSABLE",
         STREAM_ENGINE_CLOSE_APP => "LEAF_STREAM_ENGINE_CLOSE_APP",
         STREAM_ENGINE_CLOSE_NET => "LEAF_STREAM_ENGINE_CLOSE_NET",
         PLUGIN_FLAG_EMBEDS_RUNTIME => "LEAF_PLUGIN_FLAG_EMBEDS_RUNTIME",

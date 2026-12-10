@@ -102,6 +102,11 @@ pub struct Session {
     /// Instructs a multiplexed transport should creates a new underlying
     /// connection for this session, and it will be used only once.
     pub new_conn_once: bool,
+    /// The connection this session is handed with was made for the handler
+    /// that gets it and goes straight to that handler's server, so it may be
+    /// kept for a later session. Set only through a handler that says it
+    /// [`reuses_connections`](crate::proxy::OutboundStreamHandler::reuses_connections).
+    pub keep_conn: bool,
     /// The sniffed domain name from TLS SNI.
     pub tls_sniffed_domain: Option<String>,
     /// The sniffed domain name from HTTP Host.
@@ -128,6 +133,7 @@ impl Clone for Session {
             forwarded_source: self.forwarded_source,
             process_name: self.process_name.clone(),
             new_conn_once: self.new_conn_once,
+            keep_conn: self.keep_conn,
             tls_sniffed_domain: self.tls_sniffed_domain.clone(),
             http_sniffed_domain: self.http_sniffed_domain.clone(),
             dns_sniffed_domain: self.dns_sniffed_domain.clone(),
@@ -151,6 +157,7 @@ impl Default for Session {
             forwarded_source: None,
             process_name: None,
             new_conn_once: false,
+            keep_conn: false,
             tls_sniffed_domain: None,
             http_sniffed_domain: None,
             dns_sniffed_domain: None,

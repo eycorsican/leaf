@@ -441,6 +441,36 @@ pub extern "C" fn leaf_shutdown(rt_id: u16) -> bool {
     leaf::shutdown(rt_id)
 }
 
+/// Tells leaf that the device's network changed, for example from Wi-Fi to
+/// cellular.
+///
+/// Call it on every path change: from `NWPathMonitor` on Apple platforms, from a
+/// `ConnectivityManager` network callback on Android. Connections kept idle for
+/// reuse were made on the old network and are closed, so that no new session is
+/// started on a dead one; `standby` groups switch to what they remember of the
+/// new network. Sessions under way are left alone.
+///
+/// @param rt_id The ID of the leaf instance.
+/// @param network_id Identifies the network, such as the Wi-Fi SSID or the
+///                   carrier. Only its hash is kept. Null or empty if unknown.
+/// @return Returns ERR_OK on success.
+///
+/// # Safety
+/// `network_id` must be null or a valid, null-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn leaf_network_changed(rt_id: u16, network_id: *const c_char) -> i32 {
+    let network_id = if network_id.is_null() {
+        std::borrow::Cow::Borrowed("")
+    } else {
+        CStr::from_ptr(network_id).to_string_lossy()
+    };
+    if leaf::network_changed(rt_id, &network_id) {
+        ERR_OK
+    } else {
+        to_errno(leaf::Error::RuntimeManager)
+    }
+}
+
 /// Tests the configuration.
 ///
 /// @param config_path The path of the config file, must be a file with suffix .conf
@@ -1090,6 +1120,14 @@ mod builtin_tests {
     fn register(name: &str, f: Option<unsafe extern "C" fn() -> *const c_void>) -> i32 {
         let name = CString::new(name).unwrap();
         unsafe { leaf_register_plugin(name.as_ptr(), f) }
+    }
+
+    #[test]
+    fn leaf_network_changed_needs_a_running_instance() {
+        let missing = to_errno(leaf::Error::RuntimeManager);
+        for id in [std::ptr::null(), c"wifi".as_ptr()] {
+            assert_eq!(unsafe { leaf_network_changed(u16::MAX, id) }, missing);
+        }
     }
 
     #[test]

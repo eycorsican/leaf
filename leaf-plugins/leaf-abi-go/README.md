@@ -93,6 +93,16 @@ the data -- reports the same flag from `Close(CloseApp)` until that output is
 ready to pull, and wakes the host when it clears. `enginetest.Driver.ShutdownApp`
 closes the way the host does, so a plugin's own tests can check it.
 
+**One stream after another.** A protocol that ends a stream with a message of its
+own can carry the next one on the same connection, and the host keeps the
+connection for it (ABI minor 3). The plugin sets
+`StreamEngineSpec.ReusesConnections`; the engine reports `StateReusable` once a
+stream is over and implements `Reopener`. `ConnEngine` does both when given a
+`ConnReuse`, which says how to get the next stream's conn; `anytls-cabi-go` is
+the example. Do it only when `CreateArgs.HostReuses`: an older host waits for
+the socket to end. `enginetest.Driver.Reopen` starts the next stream the way the
+host does.
+
 **host_ctx.** The host's context pointer is opaque, and leaf puts an instance
 number in it rather than an address. The SDK holds it as an integer throughout
 and turns it back into a pointer only in C. Held as a Go pointer, a value like

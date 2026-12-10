@@ -52,6 +52,10 @@ impl Stage {
     /// The session this actor sees.
     pub fn session(&self, sess: &Session) -> Session {
         let mut sess = sess.clone();
+        // Only the first actor is handed a connection of its own. What a later
+        // one gets runs through the actors before it, which another session
+        // need not share.
+        sess.keep_conn &= self.index == 0;
         if let Some(next_hop) = self.next_hop.as_ref() {
             sess.destination = next_hop.clone();
             // The sniffed domains describe the destination that has just been
@@ -401,5 +405,25 @@ mod tests {
         let plan = Plan::for_stream(&[]);
         assert!(matches!(plan.dial, OutboundConnect::Unknown));
         assert!(plan.stages.is_empty());
+    }
+
+    /// A later actor's connection runs through the actors before it, which the
+    /// next session to that actor need not go through.
+    #[test]
+    fn only_the_first_actor_may_keep_its_connection() {
+        let actors = vec![protocol("a", 1), protocol("b", 2)];
+        let sess = Session {
+            keep_conn: true,
+            ..Default::default()
+        };
+        let plan = Plan::for_stream(&actors);
+        let kept: Vec<_> = plan
+            .stages
+            .iter()
+            .map(|s| s.session(&sess).keep_conn)
+            .collect();
+        assert_eq!(kept, [true, false]);
+        let sess = Session::default();
+        assert!(!plan.stages[0].session(&sess).keep_conn);
     }
 }

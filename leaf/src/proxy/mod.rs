@@ -422,6 +422,32 @@ pub async fn connect_stream_outbound(
     }
 }
 
+/// Whether `sess` may use, and leave behind, a connection `handler` keeps.
+pub fn may_reuse_connection(sess: &Session, handler: &dyn OutboundStreamHandler) -> bool {
+    !sess.new_conn_once && handler.reuses_connections()
+}
+
+/// Sets a session up on `handler` from nothing: on a connection it kept, or on
+/// one dialled for it.
+pub async fn open_stream_outbound(
+    sess: &Session,
+    dns_client: SyncDnsClient,
+    handler: &AnyOutboundHandler,
+) -> io::Result<AnyStream> {
+    let stream_handler = handler.stream()?;
+    if !may_reuse_connection(sess, stream_handler.as_ref()) {
+        let stream = connect_stream_outbound(sess, dns_client, handler).await?;
+        return stream_handler.handle(sess, None, stream).await;
+    }
+    let mut sess = sess.clone();
+    sess.keep_conn = true;
+    if let Some(stream) = stream_handler.reuse(&sess, None).await? {
+        return Ok(stream);
+    }
+    let stream = connect_stream_outbound(&sess, dns_client, handler).await?;
+    stream_handler.handle(&sess, None, stream).await
+}
+
 pub async fn connect_datagram_outbound(
     sess: &Session,
     dns_client: SyncDnsClient,
@@ -591,6 +617,25 @@ pub trait OutboundStreamHandler: Send + Sync + Unpin {
     /// resort.
     fn bounds_own_handshake(&self) -> bool {
         false
+    }
+
+    /// Whether this handler keeps connections for later sessions, and so is to
+    /// be asked for one with [`Self::reuse`] before anything is dialled.
+    ///
+    /// A connection that outlives its session cannot carry the session's
+    /// statistics, which go on the client's side instead.
+    fn reuses_connections(&self) -> bool {
+        false
+    }
+
+    /// Handles a session on a connection kept from an earlier one. `None`, with
+    /// `lhs` untouched, when there is none: dial and [`Self::handle`] then.
+    async fn reuse<'a>(
+        &'a self,
+        _sess: &'a Session,
+        _lhs: Option<&mut AnyStream>,
+    ) -> io::Result<Option<AnyStream>> {
+        Ok(None)
     }
 
     /// Handles a session with the given stream. On success, returns a

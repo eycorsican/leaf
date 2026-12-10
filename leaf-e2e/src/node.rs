@@ -428,6 +428,14 @@ impl LeafNode {
             .map_err(|err| anyhow!("node [{}] failed to reload: {}", self.name, err))
     }
 
+    /// Tells the node that the device moved to another network, as an app does.
+    pub fn network_changed(&self) -> Result<()> {
+        if !leaf::network_changed(self.rt_id, "") {
+            return Err(anyhow!("node [{}] is not running", self.name));
+        }
+        Ok(())
+    }
+
     /// Stops the node and waits for it to go away.
     ///
     /// Scenarios that care whether shutdown actually completes -- notably any

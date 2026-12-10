@@ -33,11 +33,14 @@ Two choices in the adapter are worth knowing about:
   they are cut. Under a separate TLS layer the host merges and splits the
   plugin's writes, and the padding no longer means anything. The unit tests read
   the records off the wire and check them against the scheme.
-- **One library client per outbound.** The client is where the server's padding
-  scheme is kept. One client per connection would forget the scheme every time,
-  and go on sending the default to a server that asked for another. Session
-  reuse is off: every engine instance is one connection the host owns, so there
-  is no idle session to keep.
+- **The host keeps the idle sessions, not the library.** A session carries one
+  stream after another, as the reference client's does. The connection under it
+  is the host's, so the pool is too: `PLUGIN_IDLE_CONNECTIONS` and
+  `PLUGIN_IDLE_TIMEOUT` bound it. The plugin therefore uses the library's
+  session directly rather than its client, whose pool it would be, and sends the
+  authentication message itself. The padding scheme a server hands out is kept
+  per outbound, so that the next session uses it. A host older than ABI minor 3
+  cannot keep a connection, and gets a session per stream.
 
 ## Configuration
 
@@ -74,15 +77,13 @@ Unknown keys are rejected rather than ignored.
   output only when handed a datagram — so the plugin has none, and the host
   registers the outbound for TCP. Supporting it needs a datagram path in the ABI
   that rides on a stream engine.
-- **No session reuse.** The reference client keeps idle sessions and opens new
-  streams on them; the ABI gives each engine instance its own connection, owned
-  by the host, so every connection is a new session. This is a protocol-level
-  difference an observer could see — more TLS handshakes than the reference
-  client makes — and it needs ABI support to remove. None of the servers tested
-  rejects it.
+- **Sessions are reused only where the plugin is first in line.** As an outbound
+  of its own, behind a `select` or a `failover`, or as the first actor of a
+  chain. Further down a chain its connection runs through the actors before it,
+  which the next request need not share, so there it makes a new one each time.
 - **No half close.** This is AnyTLS, not the plugin: a FIN frame ends a stream
   in both directions, so ending the application's sending side ends the
-  connection.
+  stream.
 
 ## Building
 
@@ -100,7 +101,8 @@ The unit tests run the plugin against the server half of the same library in
 process, with the engine driven the way the host drives it
 (`leaf-abi-go/enginetest`): every address kind, 4 MiB in both directions, each
 fingerprint, the exact sizes of the first records against the default scheme, a
-server's own scheme taking effect on the next connection, a wrong password, a
+server's own scheme taking effect on the next connection, streams following one
+another on one connection however each of them ended, a wrong password, a
 refused destination, certificate verification, and `Destroy` while a handshake
 is pending.
 

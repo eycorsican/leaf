@@ -1,6 +1,7 @@
 package leafabi
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -14,6 +15,7 @@ import (
 	"net"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -584,39 +586,42 @@ func identityWrap(inner net.Conn) (net.Conn, error) { return inner, nil }
 // host acts on.
 func TestConnEngineReportsBackpressureOnApplicationInput(t *testing.T) {
 	const capacity = 1024
+	release := make(chan struct{})
 	engine, err := NewConnEngine(ConnEngineConfig{
-		Wrap:               identityWrap,
+		Wrap: func(inner net.Conn) (net.Conn, error) {
+			return &stallingConn{Conn: inner, release: release}, nil
+		},
 		MaxPendingAppInput: capacity,
 	})
 	if err != nil {
 		t.Fatalf("NewConnEngine failed: %v", err)
 	}
 	defer engine.Destroy()
+	defer close(release)
 
-	// Nothing drains the network side here, so the write loop parks on the
-	// first Write and the buffer is what fills up.
+	// The write loop takes one buffer's worth and sits in Write with it, so a
+	// second is the most that can go in behind it.
 	total := 0
 	input := make([]byte, capacity)
-	for range 8 {
+	deadline := time.Now().Add(2 * time.Second)
+	for total < 2*capacity {
 		n, err := engine.Push(SideApp, input)
 		if err != nil {
 			t.Fatalf("push(app) failed: %v", err)
 		}
 		total += n
-		if n < len(input) {
-			break
-		}
-	}
-	if total > 2*capacity {
-		t.Fatalf("the engine took %d bytes with a %d byte cap", total, capacity)
-	}
-
-	deadline := time.Now().Add(2 * time.Second)
-	for engine.PollState().Has(StateWantAppInput) {
 		if time.Now().After(deadline) {
-			t.Fatal("the engine kept asking for application input while full")
+			t.Fatalf("the engine took only %d bytes", total)
 		}
-		time.Sleep(drivePeriod)
+		if n == 0 {
+			time.Sleep(drivePeriod)
+		}
+	}
+	if n, err := engine.Push(SideApp, input); n != 0 || err != nil {
+		t.Fatalf("push(app) on a full engine = %d, %v; want it refused", n, err)
+	}
+	if engine.PollState().Has(StateWantAppInput) {
+		t.Fatal("the engine asks for application input while full")
 	}
 }
 
@@ -934,4 +939,194 @@ func testServerTLSConfig(t *testing.T) *tls.Config {
 		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}},
 		MinVersion:   tls.VersionTLS12,
 	}
+}
+
+// --- one stream after another ----------------------------------------------
+
+// lineSession is the least a reusable connection can be: streams of lines, one
+// at a time, each ended by a "." from either side that the other answers.
+type lineSession struct {
+	inner  net.Conn
+	reader *bufio.Reader
+	dead   atomic.Bool
+}
+
+type lineStream struct {
+	session *lineSession
+	closed  atomic.Bool
+}
+
+func (s *lineSession) open() net.Conn { return &lineStream{session: s} }
+
+func (s *lineStream) Read(p []byte) (int, error) {
+	line, err := s.session.reader.ReadString('\n')
+	if err != nil {
+		s.session.dead.Store(true)
+		return 0, err
+	}
+	if line == ".\n" {
+		if s.closed.Load() {
+			return 0, net.ErrClosed
+		}
+		return 0, io.EOF
+	}
+	return copy(p, line), nil
+}
+
+func (s *lineStream) Write(p []byte) (int, error) { return s.session.inner.Write(p) }
+func (s *lineStream) Close() error {
+	if !s.closed.Swap(true) {
+		_, _ = s.session.inner.Write([]byte(".\n"))
+	}
+	return nil
+}
+func (s *lineStream) LocalAddr() net.Addr              { return s.session.inner.LocalAddr() }
+func (s *lineStream) RemoteAddr() net.Addr             { return s.session.inner.RemoteAddr() }
+func (s *lineStream) SetDeadline(time.Time) error      { return nil }
+func (s *lineStream) SetReadDeadline(time.Time) error  { return nil }
+func (s *lineStream) SetWriteDeadline(time.Time) error { return nil }
+
+func newLineEngine(t *testing.T) *ConnEngine {
+	t.Helper()
+	session := &lineSession{}
+	engine, err := NewConnEngine(ConnEngineConfig{
+		Wrap: func(inner net.Conn) (net.Conn, error) {
+			session.inner, session.reader = inner, bufio.NewReader(inner)
+			return session.open(), nil
+		},
+		Reuse: &ConnReuse{
+			Alive:   func() bool { return !session.dead.Load() },
+			Next:    func(CreateArgs) (net.Conn, error) { return session.open(), nil },
+			Release: func() { _ = session.inner.Close() },
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewConnEngine failed: %v", err)
+	}
+	t.Cleanup(engine.Destroy)
+	return engine
+}
+
+func waitState(t *testing.T, engine *ConnEngine, what string, ok func(StateFlags) bool) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for !ok(engine.PollState()) {
+		if time.Now().After(deadline) {
+			t.Fatalf("%s (state %#x)", what, uint32(engine.PollState()))
+		}
+		time.Sleep(drivePeriod)
+	}
+}
+
+func reusable(flags StateFlags) bool { return flags.Has(StateReusable) }
+
+// The application ends the stream. Until the engine is reusable the host must
+// see StateAppClosePending, whatever it catches in between: without it the
+// host shuts the socket down, and there is nothing left to reuse.
+func TestConnEngineIsClosePendingUntilItIsReusable(t *testing.T) {
+	engine := newLineEngine(t)
+	for range 200 {
+		pushAll(t, engine, "hello\n")
+		if got := pullNetUntil(t, engine, 6); got != "hello\n" {
+			t.Fatalf("network output = %q", got)
+		}
+		if err := engine.Close(CloseApp); err != nil {
+			t.Fatal(err)
+		}
+		answered := false
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			flags := engine.PollState()
+			if reusable(flags) {
+				break
+			}
+			if !flags.Has(StateAppClosePending) {
+				t.Fatalf("state = %#x: neither finishing nor reusable", uint32(flags))
+			}
+			if !answered && flags.Has(StateHasNetOutput) {
+				if got := pullNetUntil(t, engine, 2); got != ".\n" {
+					t.Fatalf("the stream ended with %q", got)
+				}
+				_, _ = engine.Push(SideNet, []byte(".\n"))
+				answered = true
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("never reusable (state %#x)", uint32(flags))
+			}
+		}
+		if err := engine.Reopen(CreateArgs{}); err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+		if reusable(engine.PollState()) {
+			t.Fatal("still reusable right after reopen")
+		}
+	}
+}
+
+// The peer ends the stream, with bytes just before the end. They are there to
+// pull, what the application goes on writing is dropped, and the next stream
+// starts clean.
+func TestConnEngineIsReusableAfterThePeerEndsTheStream(t *testing.T) {
+	engine := newLineEngine(t)
+	for range 200 {
+		_, _ = engine.Push(SideNet, []byte("tail\n.\n"))
+		waitState(t, engine, "never reusable", reusable)
+		pushAll(t, engine, "too late\n")
+		out := make([]byte, 16)
+		if n, err := engine.Pull(SideApp, out); err != nil || string(out[:n]) != "tail\n" {
+			t.Fatalf("pull(app) = %q, %v", out[:n], err)
+		}
+		if got := pullNetUntil(t, engine, 2); got != ".\n" {
+			t.Fatalf("network output = %q, want only the stream's end", got)
+		}
+		if err := engine.Reopen(CreateArgs{}); err != nil {
+			t.Fatalf("reopen: %v", err)
+		}
+	}
+}
+
+func TestConnEngineReopenIsRefusedUnlessReusable(t *testing.T) {
+	engine := newLineEngine(t)
+	if err := engine.Reopen(CreateArgs{}); err == nil {
+		t.Fatal("reopened in the middle of a stream")
+	}
+	_, _ = engine.Push(SideNet, []byte(".\n"))
+	waitState(t, engine, "never reusable", reusable)
+	_ = engine.Close(CloseNet)
+	if reusable(engine.PollState()) {
+		t.Fatal("reusable with the connection gone")
+	}
+	if err := engine.Reopen(CreateArgs{}); err == nil {
+		t.Fatal("reopened on a connection that is gone")
+	}
+}
+
+func pushAll(t *testing.T, engine *ConnEngine, data string) {
+	t.Helper()
+	n, err := engine.Push(SideApp, []byte(data))
+	if err != nil || n != len(data) {
+		t.Fatalf("push(app, %q) = %d, %v; want all of it taken", data, n, err)
+	}
+}
+
+// pullNetUntil pulls network output until n bytes have arrived.
+func pullNetUntil(t *testing.T, engine *ConnEngine, n int) string {
+	t.Helper()
+	var got []byte
+	out := make([]byte, 1024)
+	deadline := time.Now().Add(2 * time.Second)
+	for len(got) < n {
+		taken, err := engine.Pull(SideNet, out)
+		if err != nil {
+			t.Fatalf("pull(net) failed: %v", err)
+		}
+		got = append(got, out[:taken]...)
+		if time.Now().After(deadline) {
+			t.Fatalf("only %q came out, want %d bytes", got, n)
+		}
+		if taken == 0 {
+			time.Sleep(drivePeriod)
+		}
+	}
+	return string(got)
 }
