@@ -64,6 +64,20 @@ lazy_static! {
     pub static ref DNS_CACHE_SIZE: usize = {
         get_env_var_or("DNS_CACHE_SIZE", 64)
     };
+
+    /// Relay buffer for each direction of a TCP connection, in KiB. Smaller
+    /// on iOS, where a network extension has a hard memory limit and each
+    /// connection holds two of these: about 3.4 MiB at the connection limits
+    /// above.
+    pub static ref LINK_BUFFER_SIZE: usize = {
+        get_env_var_or("LINK_BUFFER_SIZE", 16)
+    };
+
+    /// Receive buffer for a UDP datagram, in KiB. A datagram larger than this
+    /// is truncated; small on iOS for the same reason as LINK_BUFFER_SIZE.
+    pub static ref DATAGRAM_BUFFER_SIZE: usize = {
+        get_env_var_or("DATAGRAM_BUFFER_SIZE", 2)
+    };
 }
 
 #[cfg(not(target_os = "ios"))]
@@ -81,6 +95,20 @@ lazy_static! {
     /// DNS cache size in the built-in DNS client.
     pub static ref DNS_CACHE_SIZE: usize = {
         get_env_var_or("DNS_CACHE_SIZE", 512)
+    };
+
+    /// Relay buffer for each direction of a TCP connection, in KiB. Large
+    /// enough that a bulk transfer is not paced by it: at 2 KiB a loopback
+    /// relay spends most of its time in send and receive calls and carries
+    /// about a third of what it does at 32.
+    pub static ref LINK_BUFFER_SIZE: usize = {
+        get_env_var_or("LINK_BUFFER_SIZE", 32)
+    };
+
+    /// Receive buffer for a UDP datagram, in KiB. 64 holds the largest
+    /// datagram there is, so nothing is truncated.
+    pub static ref DATAGRAM_BUFFER_SIZE: usize = {
+        get_env_var_or("DATAGRAM_BUFFER_SIZE", 64)
     };
 }
 
@@ -223,11 +251,6 @@ lazy_static! {
         get_env_bool("WS_HALF_CLOSE", false)
     };
 
-    /// Buffer size for uplink and downlink connections, in KB.
-    pub static ref LINK_BUFFER_SIZE: usize = {
-        get_env_var_or("LINK_BUFFER_SIZE", 2)
-    };
-
     pub static ref UDP_UPLINK_CHANNEL_SIZE: usize = {
         get_env_var_or("UDP_UPLINK_CHANNEL_SIZE", 256)
     };
@@ -270,11 +293,6 @@ lazy_static! {
 
     pub static ref AMUX_FRAME_CHANNEL_SIZE: usize = {
         get_env_var_or("AMUX_FRAME_CHANNEL_SIZE", 32)
-    };
-
-    /// Buffer size for UDP datagrams receiving/sending, in KB.
-    pub static ref DATAGRAM_BUFFER_SIZE: usize = {
-        get_env_var_or("DATAGRAM_BUFFER_SIZE", 2)
     };
 
     /// The timeout for an accepted inbound TCP connection to finish the proxy
