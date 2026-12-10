@@ -225,6 +225,13 @@ lazy_static! {
         get_env_bool("TCP_FIRST_PAYLOAD_WAIT", true)
     };
 
+    /// Seconds a plugin stream engine may go without making progress while it
+    /// finishes sending after the local side closed -- completing a handshake,
+    /// encoding what the application wrote last. `0` for no limit.
+    pub static ref PLUGIN_APP_CLOSE_TIMEOUT: u64 = {
+        get_env_var_or("PLUGIN_APP_CLOSE_TIMEOUT", 30)
+    };
+
     /// Whether to abort inbound TCP connections instead of closing them
     /// gracefully.
     ///

@@ -95,6 +95,9 @@ type server struct {
 	service  *anytls.Service
 	accepted chan connection
 	refuse   bool
+	// received, when set, takes everything a stream carried up to its end in
+	// place of the echo.
+	received chan []byte
 	wg       sync.WaitGroup
 }
 
@@ -102,6 +105,9 @@ type serverOptions struct {
 	password      string
 	paddingScheme string
 	refuse        bool
+	// record makes the server read each stream to its end and report what it
+	// carried, rather than echo it.
+	record bool
 }
 
 func startServer(t *testing.T, options serverOptions) *server {
@@ -111,6 +117,9 @@ func startServer(t *testing.T, options serverOptions) *server {
 		t.Fatalf("listen: %v", err)
 	}
 	s := &server{t: t, listener: listener, accepted: make(chan connection, 64), refuse: options.refuse}
+	if options.record {
+		s.received = make(chan []byte, 64)
+	}
 	scheme := []byte(options.paddingScheme)
 	if len(scheme) == 0 {
 		scheme = defaultPaddingScheme
@@ -161,6 +170,12 @@ func (s *server) NewConnectionEx(_ context.Context, conn net.Conn, _ M.Socksaddr
 		return
 	}
 	_ = N.ReportHandshakeSuccess(conn)
+	if s.received != nil {
+		data, _ := io.ReadAll(conn)
+		s.received <- data
+		_ = conn.Close()
+		return
+	}
 	_, _ = io.Copy(conn, conn)
 	_ = conn.Close()
 }
@@ -426,6 +441,33 @@ func TestClosingTheApplicationSideEndsTheConnection(t *testing.T) {
 	c.driver.CloseApp()
 	if _, err := c.driver.ReadToEnd(step); err != nil && !strings.Contains(err.Error(), "FATAL") {
 		t.Fatalf("after closing the application side: %v", err)
+	}
+}
+
+// A request written and closed at once, while the TLS handshake under AnyTLS
+// is still running: the request is encoded only once the handshake is done,
+// and ends with the FIN that closes the stream. A host that ended the socket's
+// sending side as soon as the application closed lost both. The server has to
+// receive the whole request, and then its end.
+func TestClosingRightAfterTheRequestDeliversIt(t *testing.T) {
+	args, password := argsFor(t, nil)
+	s := startServer(t, serverOptions{password: password, record: true})
+	c := dial(t, dialTCP(t, s.addr()), args, ipv4(80))
+
+	request := bytes.Repeat([]byte("request "), 8192)
+	if err := c.driver.Write(request, step); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if err := c.driver.ShutdownApp(step); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	select {
+	case got := <-s.received:
+		if !bytes.Equal(got, request) {
+			t.Fatalf("the server received %d of %d bytes", len(got), len(request))
+		}
+	case <-time.After(step):
+		t.Fatal("the stream never ended at the server")
 	}
 }
 

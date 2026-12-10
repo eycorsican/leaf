@@ -38,6 +38,10 @@ type Driver struct {
 	calls  sync.Mutex
 	engine leafabi.StreamEngine
 	wire   net.Conn
+	// wireMu covers network output from the pull that takes it to the write
+	// that puts it on the wire, so that ShutdownApp cannot end the sending
+	// side between the two.
+	wireMu sync.Mutex
 
 	appMu     sync.Mutex
 	app       bytes.Buffer
@@ -113,6 +117,7 @@ func (d *Driver) readWire() {
 func (d *Driver) drain() {
 	out := make([]byte, 32*1024)
 	for !d.isStopped() {
+		d.wireMu.Lock()
 		d.calls.Lock()
 		flags := d.engine.PollState()
 		var netBytes []byte
@@ -137,10 +142,12 @@ func (d *Driver) drain() {
 
 		if len(netBytes) > 0 {
 			if _, err := d.wire.Write(netBytes); err != nil {
+				d.wireMu.Unlock()
 				d.fail(fmt.Errorf("writing the wire: %w", err))
 				return
 			}
 		}
+		d.wireMu.Unlock()
 		if pullErr != nil {
 			d.fail(fmt.Errorf("pull: %w", pullErr))
 			return
@@ -280,6 +287,43 @@ func (d *Driver) CloseApp() {
 	d.calls.Lock()
 	defer d.calls.Unlock()
 	_ = d.engine.Close(leafabi.CloseApp)
+}
+
+// ShutdownApp is the application ending its side the way the host carries it
+// out: the engine is told with CloseApp, and the wire's sending side is ended
+// only once the engine no longer reports StateAppClosePending and has nothing
+// left for the wire. The wire has to be able to end one direction alone, as a
+// TCP conn can.
+//
+// CloseApp alone tells the engine and leaves the wire open, which is the
+// right test for an engine's own end-of-stream message; ShutdownApp is the
+// one that catches an engine that would lose bytes to a host shutting the
+// socket too soon.
+func (d *Driver) ShutdownApp(timeout time.Duration) error {
+	half, ok := d.wire.(interface{ CloseWrite() error })
+	if !ok {
+		return fmt.Errorf("a %T cannot end only its sending side", d.wire)
+	}
+	d.CloseApp()
+	deadline := time.Now().Add(timeout)
+	for {
+		d.wireMu.Lock()
+		flags := d.State()
+		if !flags.Has(leafabi.StateAppClosePending) && !flags.Has(leafabi.StateHasNetOutput) {
+			err := half.CloseWrite()
+			d.wireMu.Unlock()
+			return err
+		}
+		d.wireMu.Unlock()
+		if err := d.Err(); err != nil {
+			return err
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("the engine was still finishing %v after the application closed (state %#x)",
+				timeout, uint32(flags))
+		}
+		time.Sleep(pollPeriod)
+	}
 }
 
 // State reads the engine's state flags.

@@ -420,6 +420,15 @@ struct EngineStream {
     net_scratch: Vec<u8>,
     app_close_sent: bool,
     net_close_sent: bool,
+    /// Set while `poll_shutdown` waits on an engine that reported
+    /// `STREAM_ENGINE_STATE_APP_CLOSE_PENDING`, so that the read side, which
+    /// may be what that wait needs, knows to wake it.
+    app_close_waiting: bool,
+    /// How long that wait may go without anything moving; `None` for no limit.
+    app_close_timeout: Option<std::time::Duration>,
+    /// The deadline for the current stretch without progress. Dropped whenever
+    /// something moves, and armed again the next time the wait parks.
+    app_close_deadline: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 
 struct EngineDatagram {
@@ -790,6 +799,12 @@ impl EngineStream {
             net_scratch: vec![0u8; NET_READ_CHUNK],
             app_close_sent: false,
             net_close_sent: false,
+            app_close_waiting: false,
+            app_close_timeout: match *crate::option::PLUGIN_APP_CLOSE_TIMEOUT {
+                0 => None,
+                secs => Some(std::time::Duration::from_secs(secs)),
+            },
+            app_close_deadline: None,
         }
     }
 
@@ -1056,6 +1071,154 @@ impl EngineStream {
             flags
         ))
     }
+
+    /// Holds the socket's sending side open until the engine has put out
+    /// everything that belongs before the end of the stream.
+    ///
+    /// An engine reports `STREAM_ENGINE_STATE_APP_CLOSE_PENDING` while it
+    /// still has some of that to produce: input it has not encoded, or a
+    /// handshake that has to finish before it can. Shutting the socket down
+    /// then leaves that output nowhere to go -- a request written and
+    /// half-closed at once is lost with the rest of the handshake. So until
+    /// the flag clears this drives the engine the way the write path does:
+    /// it reads the peer when the engine asks for that, parks on the wake
+    /// when the engine is busy, and bounds only how long it may go with
+    /// nothing moving.
+    ///
+    /// An engine that never sets the flag is finished as soon as its output
+    /// has been written, which is where every engine was before ABI minor 2.
+    fn poll_finish_app_close(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        loop {
+            let flushed = std::task::ready!(self.poll_flush_net(cx))?;
+            if flushed {
+                self.app_close_deadline = None;
+            }
+            let flags = self.call_poll_state()?;
+
+            if (flags & STREAM_ENGINE_STATE_APP_CLOSE_PENDING) == 0 {
+                // An engine with threads of its own can produce the last of
+                // its output and clear the flag between the flush above and
+                // the state just read. That output is the end of the stream,
+                // so it is written before the socket is shut. A flush that
+                // moves nothing ends this either way, so an engine that
+                // advertises output it never delivers cannot hold it open.
+                if (flags & STREAM_ENGINE_STATE_HAS_NET_OUTPUT) != 0
+                    && std::task::ready!(self.poll_flush_net(cx))?
+                {
+                    continue;
+                }
+                self.app_close_waiting = false;
+                self.app_close_deadline = None;
+                return Poll::Ready(Ok(()));
+            }
+            if flushed {
+                continue;
+            }
+
+            // Busy with work of its own; the wake is what brings this back.
+            if (flags & STREAM_ENGINE_STATE_BLOCKED) != 0 {
+                return self.poll_app_close_deadline(cx, flags);
+            }
+
+            // Decoded bytes are the reader's, and taking them out is what
+            // makes room inside the engine. The reader may be parked on the
+            // socket, so it is told.
+            if (flags & STREAM_ENGINE_STATE_HAS_APP_OUTPUT) != 0
+                && self.read_decoded.len() < MAX_BUFFERED_APP_OUTPUT
+                && self.drain_app_output()? > 0
+            {
+                self.app_close_deadline = None;
+                self.host_ctx.read_waker.wake();
+                continue;
+            }
+
+            if !self.net_close_sent {
+                if self.feed_engine_from_read_buffer()? > 0 {
+                    self.app_close_deadline = None;
+                    self.host_ctx.read_waker.wake();
+                    continue;
+                }
+                if (flags & STREAM_ENGINE_STATE_WANT_NET_INPUT) != 0 {
+                    // Full in either direction: the reader has to take some
+                    // of it first, and what it takes wakes this.
+                    if self.read_decoded.len() >= MAX_BUFFERED_APP_OUTPUT
+                        || self.read_encoded.len() >= MAX_BUFFERED_NET_INPUT
+                    {
+                        return self.poll_app_close_deadline(cx, flags);
+                    }
+                    // Reading here can take the socket's read readiness from
+                    // a reader parked on it, so a reader is woken for
+                    // whatever arrives, the end of the stream included.
+                    match self.poll_read_net(cx) {
+                        Poll::Pending => return self.poll_app_close_deadline(cx, flags),
+                        Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                        Poll::Ready(Ok(0)) => {
+                            self.close_engine(STREAM_ENGINE_CLOSE_NET)?;
+                            self.net_close_sent = true;
+                        }
+                        Poll::Ready(Ok(_)) => self.app_close_deadline = None,
+                    }
+                    self.host_ctx.read_waker.wake();
+                    continue;
+                }
+            }
+
+            return Poll::Ready(Err(self.unfinished_app_close_error(flags)));
+        }
+    }
+
+    /// Parks the wait in [`Self::poll_finish_app_close`], failing it once it
+    /// has gone a whole `app_close_timeout` with nothing moving.
+    fn poll_app_close_deadline(&mut self, cx: &mut Context<'_>, flags: u32) -> Poll<io::Result<()>> {
+        self.app_close_waiting = true;
+        let Some(timeout) = self.app_close_timeout else {
+            return Poll::Pending;
+        };
+        let deadline = self
+            .app_close_deadline
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(timeout)));
+        if std::future::Future::poll(deadline.as_mut(), cx).is_pending() {
+            return Poll::Pending;
+        }
+        Poll::Ready(Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "stream engine did not finish sending after the application closed: nothing \
+                 moved for {:?} (state flags {:#06x})",
+                timeout, flags
+            ),
+        )))
+    }
+
+    /// Reports an engine still finishing after the application closed that
+    /// waits on nothing the host can give it.
+    fn unfinished_app_close_error(&self, flags: u32) -> io::Error {
+        if self.net_close_sent {
+            io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!(
+                    "the peer closed before the stream engine finished sending what the \
+                     application wrote (state flags {:#06x})",
+                    flags
+                ),
+            )
+        } else {
+            io::Error::other(format!(
+                "stream engine is still finishing after the application closed, but is not \
+                 waiting for anything (state flags {:#06x})",
+                flags
+            ))
+        }
+    }
+
+    /// Lets a [`Self::poll_finish_app_close`] that parked know the read side
+    /// moved, since what moved may be what it was waiting for.
+    fn read_side_moved(&mut self) {
+        if self.app_close_waiting {
+            self.app_close_deadline = None;
+            self.host_ctx.write_waker.wake();
+        }
+    }
 }
 
 impl Drop for EngineStream {
@@ -1132,6 +1295,9 @@ impl AsyncRead for EngineStream {
             if !self.read_decoded.is_empty() {
                 let to_copy = self.read_decoded.len().min(buf.remaining());
                 buf.put_slice(&self.read_decoded.split_to(to_copy));
+                // Room for more decoded output, which a full buffer may have
+                // been holding up.
+                self.read_side_moved();
                 return Poll::Ready(Ok(()));
             }
 
@@ -1140,6 +1306,10 @@ impl AsyncRead for EngineStream {
             }
 
             if self.feed_engine_from_read_buffer()? > 0 {
+                // The peer's bytes are often exactly what an engine finishing
+                // after the application closed is waiting for: the rest of a
+                // handshake.
+                self.read_side_moved();
                 continue;
             }
 
@@ -1181,6 +1351,9 @@ impl AsyncRead for EngineStream {
             if std::task::ready!(self.poll_read_net(cx))? == 0 {
                 self.close_engine(STREAM_ENGINE_CLOSE_NET)?;
                 self.net_close_sent = true;
+                // A wait for the engine to finish cannot be satisfied by a
+                // peer that has gone, and has to hear about it.
+                self.read_side_moved();
             }
         }
     }
@@ -1276,7 +1449,7 @@ impl AsyncWrite for EngineStream {
             self.close_engine(STREAM_ENGINE_CLOSE_APP)?;
             self.app_close_sent = true;
         }
-        std::task::ready!(self.poll_flush_net(cx))?;
+        std::task::ready!(self.poll_finish_app_close(cx))?;
         Pin::new(&mut self.stream).poll_shutdown(cx)
     }
 }
@@ -3535,6 +3708,32 @@ mod tests {
         overreport_consumed: bool,
         /// Claim to have produced more than the buffer holds.
         overreport_produced: bool,
+        /// Hold everything the application writes back from the network
+        /// until this says it may go, and report
+        /// `STREAM_ENGINE_STATE_APP_CLOSE_PENDING` once the application has
+        /// closed while any of it is still held.
+        close_release: Option<CloseRelease>,
+        /// The application input `close_release` is holding.
+        held: Vec<u8>,
+        app_closed: bool,
+        /// Every byte the peer has sent so far.
+        net_in_total: usize,
+    }
+
+    /// When an engine holding the application's input lets it go.
+    enum CloseRelease {
+        /// When the flag is set, from a thread standing in for the engine's
+        /// own: `BLOCKED` until then.
+        OnFlag(Arc<std::sync::atomic::AtomicBool>),
+        /// When the peer has sent something, as the rest of a handshake.
+        OnNetInput,
+        /// When the peer has sent this many bytes: a handshake of several
+        /// round trips, each one progress.
+        AfterNetBytes(usize),
+        /// Never, while waiting on nothing the host can give it.
+        NeverWaitingOnNothing,
+        /// Never, while claiming to be busy and never waking the host.
+        NeverBlocked,
     }
 
     impl MockEngine {
@@ -3587,11 +3786,28 @@ mod tests {
     ) -> i32 {
         let engine = &*(instance as *const MockEngine);
         let mut flags = STREAM_ENGINE_STATE_ESTABLISHED;
-        if !engine.net_out.is_empty() && engine.net_out_ready() {
+        if (!engine.net_out.is_empty() && engine.net_out_ready())
+            || (!engine.held.is_empty() && engine.released())
+        {
             flags |= STREAM_ENGINE_STATE_HAS_NET_OUTPUT;
         }
         if !engine.app_out.is_empty() {
             flags |= STREAM_ENGINE_STATE_HAS_APP_OUTPUT;
+        }
+        if engine.app_close_pending() {
+            flags |= STREAM_ENGINE_STATE_APP_CLOSE_PENDING;
+            match engine.close_release {
+                Some(CloseRelease::OnFlag(_)) | Some(CloseRelease::NeverBlocked) => {
+                    flags |= STREAM_ENGINE_STATE_BLOCKED;
+                    *state_flags = flags;
+                    return ENGINE_STATUS_OK;
+                }
+                Some(CloseRelease::NeverWaitingOnNothing) => {
+                    *state_flags = flags;
+                    return ENGINE_STATUS_OK;
+                }
+                _ => {}
+            }
         }
         if engine.is_blocked() {
             flags |= STREAM_ENGINE_STATE_BLOCKED;
@@ -3606,6 +3822,21 @@ mod tests {
     }
 
     impl MockEngine {
+        /// Whether the held application input may go to the network.
+        fn released(&self) -> bool {
+            match &self.close_release {
+                Some(CloseRelease::OnFlag(flag)) => flag.load(std::sync::atomic::Ordering::SeqCst),
+                Some(CloseRelease::OnNetInput) => self.got_net_input,
+                Some(CloseRelease::AfterNetBytes(n)) => self.net_in_total >= *n,
+                Some(_) => false,
+                None => true,
+            }
+        }
+
+        fn app_close_pending(&self) -> bool {
+            self.app_closed && self.close_release.is_some() && !self.released()
+        }
+
         fn is_blocked(&self) -> bool {
             self.blocked_until
                 .as_ref()
@@ -3662,7 +3893,11 @@ mod tests {
                     None => input.len(),
                 };
                 let take = input.len().min(room);
-                engine.net_out.extend_from_slice(&input[..take]);
+                if engine.close_release.is_some() {
+                    engine.held.extend_from_slice(&input[..take]);
+                } else {
+                    engine.net_out.extend_from_slice(&input[..take]);
+                }
                 *consumed = if engine.overreport_consumed {
                     input.len() + 1
                 } else {
@@ -3671,6 +3906,7 @@ mod tests {
             }
             STREAM_SIDE_NET => {
                 engine.got_net_input = true;
+                engine.net_in_total += input.len();
                 engine.app_out.extend_from_slice(input);
                 *consumed = input.len();
             }
@@ -3691,6 +3927,10 @@ mod tests {
             *produced = 0;
             return ENGINE_STATUS_OK;
         }
+        if side == STREAM_SIDE_NET && engine.released() && !engine.held.is_empty() {
+            let held = std::mem::take(&mut engine.held);
+            engine.net_out.extend_from_slice(&held);
+        }
         let source = match side {
             STREAM_SIDE_APP => &mut engine.app_out,
             STREAM_SIDE_NET => &mut engine.net_out,
@@ -3710,7 +3950,11 @@ mod tests {
         ENGINE_STATUS_OK
     }
 
-    unsafe extern "C" fn mock_close(_instance: *mut std::ffi::c_void, _flags: u32) -> i32 {
+    unsafe extern "C" fn mock_close(instance: *mut std::ffi::c_void, flags: u32) -> i32 {
+        let engine = &mut *(instance as *mut MockEngine);
+        if (flags & STREAM_ENGINE_CLOSE_APP) != 0 {
+            engine.app_closed = true;
+        }
         ENGINE_STATUS_OK
     }
 
@@ -4007,6 +4251,329 @@ mod tests {
                 err.to_string().contains("made no progress"),
                 "unexpected error: {err}"
             );
+            drop(stream);
+            unsafe { drop(Box::from_raw(instance)) };
+        });
+    }
+
+    /// Reads everything the peer receives until the host shuts the socket's
+    /// sending side, which is the order the far end sees.
+    async fn read_until_shutdown(mut far: tokio::io::DuplexStream) -> Vec<u8> {
+        let mut got = Vec::new();
+        far.read_to_end(&mut got).await.unwrap();
+        got
+    }
+
+    /// The engine encodes the application's last bytes on a thread of its own
+    /// after the application has closed, as a Go engine over `ConnEngine`
+    /// does. The host has to wait for them: shutting the socket first leaves
+    /// the peer an end of stream with nothing in front of it.
+    #[test]
+    fn shutdown_waits_for_an_engine_finishing_on_a_thread_of_its_own() {
+        block_on(async move {
+            let (near, far) = tokio::io::duplex(4096);
+            let peer = tokio::spawn(read_until_shutdown(far));
+
+            let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let engine = MockEngine {
+                close_release: Some(CloseRelease::OnFlag(Arc::clone(&release))),
+                ..Default::default()
+            };
+            let (mut stream, instance, host_ctx) = engine.into_stream(Box::new(near) as AnyStream);
+
+            let host_ctx = host_ctx as usize;
+            let engine_thread = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                release.store(true, std::sync::atomic::Ordering::SeqCst);
+                unsafe { host_wake_callback(host_ctx as *mut std::ffi::c_void) };
+            });
+
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                stream.write_all(b"the last request").await.unwrap();
+                stream.shutdown().await.unwrap();
+            })
+            .await
+            .expect("the shutdown was never woken");
+            assert_eq!(peer.await.unwrap(), b"the last request".to_vec());
+
+            engine_thread.join().unwrap();
+            drop(stream);
+            unsafe { drop(Box::from_raw(instance)) };
+        });
+    }
+
+    /// The engine took the request during its handshake and can only encode it
+    /// once the peer has answered, as ShadowTLS does. The host has to keep the
+    /// conversation going -- read the peer, hand its bytes over -- with the
+    /// sending side still open, and what the peer said has to reach the
+    /// reader afterwards.
+    #[test]
+    fn shutdown_reads_the_peer_for_an_engine_that_needs_it_to_finish() {
+        block_on(async move {
+            let (near, far) = tokio::io::duplex(4096);
+            let peer = tokio::spawn(async move {
+                let mut far = far;
+                far.write_all(b"server-hello").await.unwrap();
+                read_until_shutdown(far).await
+            });
+
+            let engine = MockEngine {
+                close_release: Some(CloseRelease::OnNetInput),
+                ..Default::default()
+            };
+            let (mut stream, instance, _host_ctx) = engine.into_stream(Box::new(near) as AnyStream);
+
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                stream.write_all(b"the request").await.unwrap();
+                stream.shutdown().await.unwrap();
+                let mut answer = vec![0u8; 12];
+                stream.read_exact(&mut answer).await.unwrap();
+                assert_eq!(answer, b"server-hello".to_vec());
+            })
+            .await
+            .expect("the shutdown never finished");
+            assert_eq!(peer.await.unwrap(), b"the request".to_vec());
+
+            drop(stream);
+            unsafe { drop(Box::from_raw(instance)) };
+        });
+    }
+
+    /// The same wait with the stream split, as a relay that runs each
+    /// direction on a task of its own does: the reader is parked on the socket
+    /// while the shutdown reads from it. Each has to wake the other, or the
+    /// shutdown never sees the peer's answer or the reader never gets it.
+    #[test]
+    fn a_split_stream_finishes_its_close_while_the_reader_waits_on_the_socket() {
+        block_on(async move {
+            let (near, far) = tokio::io::duplex(4096);
+            let (peer_says, peer_may_speak) = tokio::sync::oneshot::channel::<()>();
+            let peer = tokio::spawn(async move {
+                let mut far = far;
+                // Only once the shutdown is already waiting.
+                let _ = peer_may_speak.await;
+                far.write_all(b"server-hello").await.unwrap();
+                read_until_shutdown(far).await
+            });
+
+            let engine = MockEngine {
+                close_release: Some(CloseRelease::OnNetInput),
+                ..Default::default()
+            };
+            let (stream, instance, _host_ctx) = engine.into_stream(Box::new(near) as AnyStream);
+            let (mut read_half, mut write_half) = tokio::io::split(stream);
+
+            let reader = tokio::spawn(async move {
+                let mut answer = vec![0u8; 12];
+                read_half.read_exact(&mut answer).await.unwrap();
+                (answer, read_half)
+            });
+
+            let writer = tokio::spawn(async move {
+                write_half.write_all(b"the request").await.unwrap();
+                write_half.shutdown().await.unwrap();
+                write_half
+            });
+
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            peer_says.send(()).unwrap();
+
+            let (writer, reader) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                (writer.await.unwrap(), reader.await.unwrap())
+            })
+            .await
+            .expect("the two halves never finished");
+            assert_eq!(reader.0, b"server-hello".to_vec());
+            assert_eq!(peer.await.unwrap(), b"the request".to_vec());
+
+            drop(reader.1.unsplit(writer));
+            unsafe { drop(Box::from_raw(instance)) };
+        });
+    }
+
+    /// The other order: the shutdown parks first, then the reader parks on
+    /// the socket after it and is the one the peer's answer wakes. What the
+    /// reader hands the engine is what the shutdown was waiting for, so the
+    /// reader has to wake it.
+    #[test]
+    fn a_split_stream_finishes_its_close_when_the_reader_takes_the_answer() {
+        block_on(async move {
+            let (near, far) = tokio::io::duplex(4096);
+            let (peer_says, peer_may_speak) = tokio::sync::oneshot::channel::<()>();
+            let peer = tokio::spawn(async move {
+                let mut far = far;
+                let _ = peer_may_speak.await;
+                far.write_all(b"server-hello").await.unwrap();
+                read_until_shutdown(far).await
+            });
+
+            let engine = MockEngine {
+                close_release: Some(CloseRelease::OnNetInput),
+                ..Default::default()
+            };
+            let (stream, instance, _host_ctx) = engine.into_stream(Box::new(near) as AnyStream);
+            let (mut read_half, mut write_half) = tokio::io::split(stream);
+
+            let writer = tokio::spawn(async move {
+                write_half.write_all(b"the request").await.unwrap();
+                write_half.shutdown().await.unwrap();
+                write_half
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+            let reader = tokio::spawn(async move {
+                let mut answer = vec![0u8; 12];
+                read_half.read_exact(&mut answer).await.unwrap();
+                (answer, read_half)
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            peer_says.send(()).unwrap();
+
+            let (writer, reader) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                (writer.await.unwrap(), reader.await.unwrap())
+            })
+            .await
+            .expect("the two halves never finished");
+            assert_eq!(reader.0, b"server-hello".to_vec());
+            assert_eq!(peer.await.unwrap(), b"the request".to_vec());
+
+            drop(reader.1.unsplit(writer));
+            unsafe { drop(Box::from_raw(instance)) };
+        });
+    }
+
+    /// An engine that never reports the flag is shut down as before: at once,
+    /// without reading the peer, whatever else the engine is waiting for.
+    #[test]
+    fn shutdown_is_immediate_for_an_engine_that_never_reports_the_flag() {
+        block_on(async move {
+            let (near, far) = tokio::io::duplex(4096);
+            // The peer says nothing at all, so a host that waited on it would
+            // hang here.
+            let peer = tokio::spawn(read_until_shutdown(far));
+
+            let engine = MockEngine::default();
+            let (mut stream, instance, _host_ctx) = engine.into_stream(Box::new(near) as AnyStream);
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                stream.write_all(b"hello").await.unwrap();
+                stream.shutdown().await.unwrap();
+            })
+            .await
+            .expect("the shutdown waited on an engine that asked for nothing");
+            assert_eq!(peer.await.unwrap(), b"hello".to_vec());
+
+            drop(stream);
+            unsafe { drop(Box::from_raw(instance)) };
+        });
+    }
+
+    /// An engine still finishing but waiting on nothing the host can give it
+    /// is broken, and the host says so rather than hold the connection open.
+    #[test]
+    fn shutdown_reports_an_engine_that_finishes_on_nothing() {
+        block_on(async move {
+            let (near, _far) = tokio::io::duplex(4096);
+            let engine = MockEngine {
+                close_release: Some(CloseRelease::NeverWaitingOnNothing),
+                ..Default::default()
+            };
+            let (mut stream, instance, _host_ctx) = engine.into_stream(Box::new(near) as AnyStream);
+            stream.write_all(b"hello").await.unwrap();
+            let err = stream.shutdown().await.unwrap_err();
+            assert!(
+                err.to_string().contains("not waiting for anything"),
+                "unexpected error: {err}"
+            );
+            drop(stream);
+            unsafe { drop(Box::from_raw(instance)) };
+        });
+    }
+
+    /// A peer that goes away before the engine could finish takes with it any
+    /// chance of finishing. That is a failure to report, not a wait.
+    #[test]
+    fn shutdown_reports_a_peer_that_leaves_before_the_engine_finishes() {
+        block_on(async move {
+            let (near, far) = tokio::io::duplex(4096);
+            let engine = MockEngine {
+                close_release: Some(CloseRelease::OnNetInput),
+                ..Default::default()
+            };
+            let (mut stream, instance, _host_ctx) = engine.into_stream(Box::new(near) as AnyStream);
+            stream.write_all(b"hello").await.unwrap();
+            drop(far);
+            let err = tokio::time::timeout(std::time::Duration::from_secs(5), stream.shutdown())
+                .await
+                .expect("the shutdown waited on a peer that had gone")
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof, "unexpected error: {err}");
+            assert!(
+                err.to_string().contains("peer closed before"),
+                "unexpected error: {err}"
+            );
+            drop(stream);
+            unsafe { drop(Box::from_raw(instance)) };
+        });
+    }
+
+    /// An engine that claims to be busy finishing and never wakes the host
+    /// would hold the connection open for good. The wait is bounded.
+    #[test]
+    fn shutdown_gives_up_on_an_engine_that_never_finishes() {
+        block_on(async move {
+            let (near, _far) = tokio::io::duplex(4096);
+            let engine = MockEngine {
+                close_release: Some(CloseRelease::NeverBlocked),
+                ..Default::default()
+            };
+            let (mut stream, instance, _host_ctx) = engine.into_stream(Box::new(near) as AnyStream);
+            stream.app_close_timeout = Some(std::time::Duration::from_millis(100));
+            stream.write_all(b"hello").await.unwrap();
+            let err = tokio::time::timeout(std::time::Duration::from_secs(5), stream.shutdown())
+                .await
+                .expect("the wait was not bounded")
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut, "unexpected error: {err}");
+            assert!(
+                err.to_string().contains("did not finish sending"),
+                "unexpected error: {err}"
+            );
+            drop(stream);
+            unsafe { drop(Box::from_raw(instance)) };
+        });
+    }
+
+    /// The bound is on a stretch with nothing moving, not on the whole wait:
+    /// an engine that keeps making progress may take longer than the timeout
+    /// in all.
+    #[test]
+    fn shutdown_bounds_only_the_time_without_progress() {
+        block_on(async move {
+            let (near, far) = tokio::io::duplex(4096);
+            let peer = tokio::spawn(async move {
+                let mut far = far;
+                // Four answers, 60ms apart: 240ms in all against a timeout of
+                // 100ms, with no gap as long as the timeout.
+                for _ in 0..4 {
+                    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                    far.write_all(b"x").await.unwrap();
+                }
+                read_until_shutdown(far).await
+            });
+
+            // Released by the peer's fourth byte.
+            let engine = MockEngine {
+                close_release: Some(CloseRelease::AfterNetBytes(4)),
+                ..Default::default()
+            };
+            let (mut stream, instance, _host_ctx) = engine.into_stream(Box::new(near) as AnyStream);
+            stream.app_close_timeout = Some(std::time::Duration::from_millis(100));
+            stream.write_all(b"hello").await.unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(5), stream.shutdown())
+                .await
+                .expect("the shutdown never finished")
+                .unwrap();
+            assert_eq!(peer.await.unwrap(), b"hello".to_vec());
             drop(stream);
             unsafe { drop(Box::from_raw(instance)) };
         });

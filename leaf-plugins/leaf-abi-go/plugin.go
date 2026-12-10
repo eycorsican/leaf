@@ -161,6 +161,15 @@ const (
 	// without a wake callback would park the host forever, so the SDK masks it
 	// off when the host offered none.
 	StateBlocked StateFlags = C.LEAF_STREAM_ENGINE_STATE_BLOCKED
+	// StateAppClosePending says the application has closed its side and the
+	// engine has not yet produced everything that goes out before the end of
+	// the stream: input it has not encoded, a handshake that has to finish
+	// first, or the protocol's own end-of-stream message. The host keeps the
+	// socket's sending side open, driving the engine as the other flags ask,
+	// until the flag clears. Report it only between Close(CloseApp) and the
+	// moment the last of that output is ready to pull, and wake the host when
+	// it clears.
+	StateAppClosePending StateFlags = C.LEAF_STREAM_ENGINE_STATE_APP_CLOSE_PENDING
 )
 
 // Has reports whether every flag in other is set.

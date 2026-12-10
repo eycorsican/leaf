@@ -203,6 +203,23 @@ pub fn scenarios() -> Vec<Scenario> {
         .timeout(Duration::from_secs(60)),
     );
     scenarios.push(
+        Scenario::new("app-close/engine-finishes-on-a-thread-of-its-own", "app-close", || {
+            boxed(engine_finishes_on_a_thread_of_its_own())
+        })
+        .tags([Tag::Plugin, Tag::Hostile])
+        .needs([Fixture::Conformance])
+        .timeout(Duration::from_secs(45)),
+    );
+    scenarios.push(
+        Scenario::new("app-close/engine-that-never-finishes-is-bounded", "app-close", || {
+            boxed(engine_that_never_finishes_is_bounded())
+        })
+        .tags([Tag::Plugin, Tag::Hostile])
+        .needs([Fixture::Conformance])
+        .env("PLUGIN_APP_CLOSE_TIMEOUT", "1")
+        .timeout(Duration::from_secs(45)),
+    );
+    scenarios.push(
         Scenario::new("hostile/instances-are-destroyed", "hostile", || {
             boxed(instances_are_destroyed())
         })
@@ -552,6 +569,86 @@ async fn wake_from_a_plugin_thread() -> Result<()> {
         ROUNDS,
         after.instances_created - before.instances_created
     );
+
+    node.shutdown().await
+}
+
+/// A request written and half-closed at once, through an engine that lets it
+/// go only after the application has closed, from a thread of its own.
+///
+/// This is how an engine over Go's `ConnEngine` behaves, without the timing
+/// that makes the Go case flaky to reproduce: the host has to hold the
+/// socket's sending side open while the engine reports
+/// `STREAM_ENGINE_STATE_APP_CLOSE_PENDING`, park on it while it is `BLOCKED`,
+/// and pick the output up when its thread wakes it. A host that shut the socket
+/// at once delivers the end of the request to the echo with nothing in front
+/// of it, and the echo comes back empty. Run under the sanitizer lane too: the
+/// wake arrives from a thread the host does not own, in the middle of a
+/// shutdown.
+async fn engine_finishes_on_a_thread_of_its_own() -> Result<()> {
+    const ROUNDS: u64 = 4;
+
+    let before = conformance::stats()?;
+    let origin = Origin::tcp_echo().await?;
+    let node = start_node(origin.addr(), "fault=close-on-a-thread").await?;
+    let socks = Socks5::new(node.socks_addr()?);
+
+    for round in 0..ROUNDS {
+        let payload = flow::pseudo_random(64 * 1024, 0xc105e + round);
+        let mut stream = socks.connect(origin.addr()).await?;
+        stream.write_all(&payload).await?;
+        stream.flush().await?;
+        stream.shutdown().await?;
+        let mut echoed = Vec::new();
+        tokio::time::timeout(VERDICT, stream.read_to_end(&mut echoed))
+            .await
+            .context("the echo never ended after the half close")??;
+        ensure!(
+            echoed.len() == payload.len(),
+            "round {}: {} of {} bytes came back after the half close",
+            round,
+            echoed.len(),
+            payload.len()
+        );
+        ensure!(echoed == payload, "round {}: the echo came back altered", round);
+    }
+
+    let after = conformance::wait_for_balanced_instances(Duration::from_secs(20)).await?;
+    ensure!(
+        after.instances_created - before.instances_created == ROUNDS,
+        "expected {} instances, saw {}",
+        ROUNDS,
+        after.instances_created - before.instances_created
+    );
+    node.shutdown().await
+}
+
+/// An engine that says it is still finishing after the application closed,
+/// and never finishes or wakes the host.
+///
+/// Waiting on it is right; waiting forever is not. The relay has no timeout of
+/// its own while one direction is shutting down, so without the host's bound
+/// this connection would stay open for as long as the far end did, holding
+/// its instance. With `PLUGIN_APP_CLOSE_TIMEOUT` at one second it has to fail
+/// within the verdict, say why, and give its instance back.
+async fn engine_that_never_finishes_is_bounded() -> Result<()> {
+    let origin = Origin::tcp_echo().await?;
+    let node = start_node(origin.addr(), "fault=close-never-finishes").await?;
+    let socks = Socks5::new(node.socks_addr()?);
+
+    let mut stream = socks.connect(origin.addr()).await?;
+    flow::echo_roundtrip(&mut stream, b"hello").await?;
+    stream.shutdown().await?;
+    // The echo never sees the end of the request, so it never ends its side:
+    // only the host's bound can end this connection.
+    let mut rest = Vec::new();
+    tokio::time::timeout(VERDICT, stream.read_to_end(&mut rest))
+        .await
+        .context("the connection outlived an engine that never finished closing")?
+        .ok();
+    logs::wait_for("did not finish sending after the application closed", VERDICT).await?;
+    drop(stream);
+    conformance::wait_for_balanced_instances(Duration::from_secs(20)).await?;
 
     node.shutdown().await
 }

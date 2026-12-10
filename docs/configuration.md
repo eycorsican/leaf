@@ -805,6 +805,7 @@ loopback.
 | `INCOMING_ACCEPT_CONCURRENCY` | Handshakes a `chain` inbound runs at once | `256` |
 | `TCP_UPLINK_TIMEOUT` | Seconds to keep sending after the remote side closed | `10` |
 | `TCP_DOWNLINK_TIMEOUT` | Seconds to keep receiving after the local side closed | `10` |
+| `PLUGIN_APP_CLOSE_TIMEOUT` | Seconds a plugin stream engine may go without progress while it finishes sending after the local side closed: a handshake still under way, input not yet encoded. The connection fails after that. `0` for no limit | `30` |
 | `TCP_INBOUND_ABORT_ON_CLOSE` | *Flexible.* Reset rather than close inbound sockets | `false` |
 | `WS_HALF_CLOSE` | *Flexible.* Signal half-close over WebSocket with a Close frame; only safe between leaf nodes | `false` |
 | `UDP_SESSION_TIMEOUT` | Seconds before an idle UDP session ends | `30` |

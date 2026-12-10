@@ -108,6 +108,16 @@ enum Fault {
     BadLogTarget,
     /// Fail a call and then claim the explanation is `usize::MAX` bytes long.
     HugeErrorLength,
+    /// Hold everything the application writes, and let it go only after the
+    /// application has closed, from a thread of the engine's own: reporting
+    /// `STREAM_ENGINE_STATE_APP_CLOSE_PENDING` and `BLOCKED` until then, and
+    /// waking the host when it is done. The shape of an engine that encodes
+    /// on threads of its own, made deterministic.
+    CloseOnAThread,
+    /// Once the application has closed, report
+    /// `STREAM_ENGINE_STATE_APP_CLOSE_PENDING` and `BLOCKED` forever, and never
+    /// wake the host.
+    CloseNeverFinishes,
 }
 
 impl Fault {
@@ -128,6 +138,8 @@ impl Fault {
                 "wake-from-thread" => Fault::WakeFromThread,
                 "bad-log-target" => Fault::BadLogTarget,
                 "huge-error-length" => Fault::HugeErrorLength,
+                "close-on-a-thread" => Fault::CloseOnAThread,
+                "close-never-finishes" => Fault::CloseNeverFinishes,
                 _ => Fault::None,
             };
         }
@@ -174,6 +186,15 @@ struct Engine {
     /// A thread calling the host's readiness callback, and the flag that stops
     /// it. Joined in `destroy_instance`, as the ABI requires.
     waker: Option<(Arc<AtomicBool>, std::thread::JoinHandle<()>)>,
+    /// `CloseOnAThread`: what the application wrote, held back.
+    held: VecDeque<u8>,
+    /// `CloseOnAThread`: set by the closing thread once `held` may go.
+    released: Arc<AtomicBool>,
+    /// `CloseOnAThread`: the host's wake, until the close hands it to the
+    /// closing thread.
+    close_waker: Option<HostWaker>,
+    /// `CloseOnAThread`: the closing thread, joined in `destroy_instance`.
+    closer: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Engine {
@@ -187,7 +208,37 @@ impl Engine {
             app_wrote: false,
             last_error: None,
             waker: None,
+            held: VecDeque::new(),
+            released: Arc::new(AtomicBool::new(false)),
+            close_waker: None,
+            closer: None,
         }
+    }
+
+    /// Whether the application has closed and the engine has not finished
+    /// carrying that out.
+    fn app_close_pending(&self) -> bool {
+        match self.fault {
+            Fault::CloseOnAThread => self.app_in_closed && !self.released.load(Ordering::SeqCst),
+            Fault::CloseNeverFinishes => self.app_in_closed,
+            _ => false,
+        }
+    }
+
+    /// Starts the thread that lets the held input go a little later and then
+    /// wakes the host, as an engine finishing its own work does.
+    fn start_closer(&mut self) {
+        let Some(waker) = self.close_waker.take() else {
+            // No wake to call: let it go at once rather than park the host.
+            self.released.store(true, Ordering::SeqCst);
+            return;
+        };
+        let released = Arc::clone(&self.released);
+        self.closer = Some(std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            released.store(true, Ordering::SeqCst);
+            waker.wake();
+        }));
     }
 
     /// Starts a thread that wakes the host until the instance goes away.
@@ -328,6 +379,9 @@ unsafe extern "C" fn create_instance(args: *const EngineCreateArgs) -> *mut c_vo
             engine.start_waker(waker);
         }
     }
+    if fault == Fault::CloseOnAThread {
+        engine.close_waker = host_waker(args);
+    }
     if fault == Fault::BadLogTarget {
         if let Some(logger) = host_logger(args) {
             logger.log_with_target(
@@ -349,6 +403,9 @@ unsafe extern "C" fn destroy_instance(instance: *mut c_void) {
     }
     let mut engine = Box::from_raw(instance as *mut Engine);
     engine.stop_waker();
+    if let Some(closer) = engine.closer.take() {
+        let _ = closer.join();
+    }
     drop(engine);
     DESTROYED.fetch_add(1, Ordering::SeqCst);
 }
@@ -371,7 +428,9 @@ unsafe extern "C" fn poll_state(instance: *mut c_void, state_flags: *mut u32) ->
     }
 
     let mut flags = STREAM_ENGINE_STATE_ESTABLISHED;
-    if !engine.net_out.is_empty() {
+    if !engine.net_out.is_empty()
+        || (!engine.held.is_empty() && engine.released.load(Ordering::SeqCst))
+    {
         flags |= STREAM_ENGINE_STATE_HAS_NET_OUTPUT;
     }
     if !engine.app_out.is_empty() {
@@ -387,6 +446,9 @@ unsafe extern "C" fn poll_state(instance: *mut c_void, state_flags: *mut u32) ->
     }
     if engine.net_in_closed {
         flags |= STREAM_ENGINE_STATE_PEER_CLOSED;
+    }
+    if engine.app_close_pending() {
+        flags |= STREAM_ENGINE_STATE_APP_CLOSE_PENDING | STREAM_ENGINE_STATE_BLOCKED;
     }
     *state_flags = flags;
     ENGINE_STATUS_OK
@@ -433,7 +495,11 @@ unsafe extern "C" fn push(
     match side {
         STREAM_SIDE_APP => {
             engine.app_wrote |= take > 0;
-            engine.net_out.extend(&input[..take]);
+            if engine.fault == Fault::CloseOnAThread {
+                engine.held.extend(&input[..take]);
+            } else {
+                engine.net_out.extend(&input[..take]);
+            }
         }
         STREAM_SIDE_NET => {
             if engine.fault == Fault::RefuseNetInput {
@@ -470,6 +536,11 @@ unsafe extern "C" fn pull(
     if produced.is_null() {
         return ENGINE_STATUS_INVALID_ARGUMENT;
     }
+    if side == STREAM_SIDE_NET && engine.released.load(Ordering::SeqCst) && !engine.held.is_empty()
+    {
+        let held = std::mem::take(&mut engine.held);
+        engine.net_out.extend(held);
+    }
     let source = match side {
         STREAM_SIDE_APP => &mut engine.app_out,
         STREAM_SIDE_NET => &mut engine.net_out,
@@ -497,8 +568,11 @@ unsafe extern "C" fn close(instance: *mut c_void, flags: u32) -> i32 {
     let Some(engine) = engine(instance) else {
         return ENGINE_STATUS_INVALID_ARGUMENT;
     };
-    if (flags & STREAM_ENGINE_CLOSE_APP) != 0 {
+    if (flags & STREAM_ENGINE_CLOSE_APP) != 0 && !engine.app_in_closed {
         engine.app_in_closed = true;
+        if engine.fault == Fault::CloseOnAThread {
+            engine.start_closer();
+        }
     }
     if (flags & STREAM_ENGINE_CLOSE_NET) != 0 {
         engine.net_in_closed = true;
