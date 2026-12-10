@@ -43,11 +43,14 @@ type ConnEngine struct {
 	appIn  bytes.Buffer
 	appOut bytes.Buffer
 
-	handshakeDone   bool
-	closedAppIn     bool
-	closedNetIn     bool
-	peerClosed      bool
-	readDone        bool
+	handshakeDone bool
+	closedAppIn   bool
+	closedNetIn   bool
+	peerClosed    bool
+	readDone      bool
+	// writeDone is set once the write loop has carried out the application's
+	// close: everything it wrote, then the protocol's end of stream.
+	writeDone       bool
 	transportClosed bool
 	fatal           error
 }
@@ -235,6 +238,27 @@ func (e *ConnEngine) PollState() StateFlags {
 		e.netOut.Len() == 0 && e.appOut.Len() == 0 {
 		flags |= StateBlocked
 	}
+	// The application has closed, but the write loop has not carried that out
+	// yet: the handshake may still be running, with what the application wrote
+	// waiting behind it, or the loop may still be encoding. Its output is the
+	// end of the stream, and a host that shut the socket's sending side now
+	// would have nowhere to put it -- ShadowTLS lost a request written and
+	// half-closed at once that way, with the rest of its handshake. So the
+	// host is told to hold the socket open until the loop is done, which wakes
+	// it.
+	appClosePending := e.fatal == nil && !e.transportClosed && e.closedAppIn && !e.writeDone
+	if appClosePending {
+		flags |= StateAppClosePending
+	}
+	// After the handshake the write loop needs nothing from the host to
+	// finish. While the peer is still there the host goes on reading it, which
+	// is harmless; once the peer has gone there is nothing left to read, and
+	// without BLOCKED the host would take an engine that wants nothing for one
+	// that can never finish. Before the handshake the peer is what it is
+	// waiting on, which the read side's own rule above covers.
+	if appClosePending && e.handshakeDone && e.closedNetIn && e.netOut.Len() == 0 {
+		flags |= StateBlocked
+	}
 	return flags
 }
 
@@ -411,9 +435,16 @@ func (e *ConnEngine) writeLoop() {
 					e.setFatalLocked(err)
 					e.mu.Unlock()
 				}
-				return
+			} else {
+				_ = e.outer.Close()
 			}
-			_ = e.outer.Close()
+			// Whatever ending the sending side produced is in netOut by now:
+			// memConn's writes land there before they return. Only then may
+			// the host shut the socket, and it may be parked waiting to.
+			e.mu.Lock()
+			e.writeDone = true
+			e.notifyLocked()
+			e.mu.Unlock()
 			return
 		}
 		data := append([]byte(nil), e.appIn.Bytes()...)

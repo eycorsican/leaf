@@ -30,6 +30,9 @@ type driver struct {
 	calls  sync.Mutex
 	engine StreamEngine
 	wire   net.Conn
+	// wireMu covers network output from the pull that takes it to the write
+	// that puts it on the wire, so that a shutdown cannot slip in between.
+	wireMu sync.Mutex
 
 	appMu sync.Mutex
 	app   bytes.Buffer
@@ -90,6 +93,7 @@ func (d *driver) drain() {
 		default:
 		}
 
+		d.wireMu.Lock()
 		d.calls.Lock()
 		flags := d.engine.PollState()
 		var netOut, appOut int
@@ -112,9 +116,11 @@ func (d *driver) drain() {
 
 		if len(netBytes) > 0 {
 			if _, err := d.wire.Write(netBytes); err != nil {
+				d.wireMu.Unlock()
 				return
 			}
 		}
+		d.wireMu.Unlock()
 		if netOut == 0 && appOut == 0 {
 			time.Sleep(drivePeriod)
 		}
@@ -166,6 +172,40 @@ func (d *driver) closeApp() {
 	d.calls.Lock()
 	defer d.calls.Unlock()
 	_ = d.engine.Close(CloseApp)
+}
+
+// shutdownApp is the host's half close: it tells the engine the application
+// has finished, waits while the engine reports StateAppClosePending or still
+// has output for the wire, and only then ends the socket's sending side. The
+// wire has to be able to half close, as a TCP conn can.
+func (d *driver) shutdownApp(t *testing.T) {
+	t.Helper()
+	d.closeApp()
+	half, ok := d.wire.(interface{ CloseWrite() error })
+	if !ok {
+		t.Fatalf("a %T cannot end only its sending side", d.wire)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		d.wireMu.Lock()
+		flags := d.pollState()
+		if !flags.Has(StateAppClosePending) && !flags.Has(StateHasNetOutput) {
+			err := half.CloseWrite()
+			d.wireMu.Unlock()
+			if err != nil {
+				t.Fatalf("closing the sending side of the wire: %v", err)
+			}
+			return
+		}
+		d.wireMu.Unlock()
+		if flags.Has(StateFatal) {
+			t.Fatalf("the engine went fatal while finishing after the application closed")
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the engine never finished after the application closed (state %#x)", uint32(flags))
+		}
+		time.Sleep(drivePeriod)
+	}
 }
 
 func (d *driver) pollState() StateFlags {
@@ -283,6 +323,255 @@ func TestConnEngineHalfCloseKeepsReading(t *testing.T) {
 	d.closeApp()
 	if got := d.readApp(t, len(reply)); !bytes.Equal(got, reply) {
 		t.Fatalf("got %d bytes of the reply after a half close, want all %d", len(got), len(reply))
+	}
+}
+
+// tcpPair is a loopback TCP connection, for the tests that need a wire that
+// can half close: net.Pipe cannot end one direction alone.
+func tcpPair(t *testing.T) (client, server net.Conn) {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer listener.Close()
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			accepted <- nil
+			return
+		}
+		accepted <- conn
+	}()
+	client, err = net.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	server = <-accepted
+	if server == nil {
+		t.Fatal("accept failed")
+	}
+	t.Cleanup(func() {
+		_ = client.Close()
+		_ = server.Close()
+	})
+	return client, server
+}
+
+// A request written and half-closed at once, while the handshake is still
+// under way, is the case the host's half close has to wait for: everything
+// the application wrote, then the close notify, comes out of the write loop
+// only after the handshake, and a socket shut before then loses all of it
+// along with the rest of the handshake. The server answers only once it has
+// the whole request and its end, so the answer exists only if nothing was
+// lost.
+func TestConnEngineHalfCloseRightAfterTheRequest(t *testing.T) {
+	serverConfig := testServerTLSConfig(t)
+	clientSide, serverSide := tcpPair(t)
+
+	request := bytes.Repeat([]byte("request "), 8192)
+	verdict := make(chan string, 1)
+	go func() {
+		server := tls.Server(serverSide, serverConfig)
+		defer server.Close()
+		got, err := io.ReadAll(server)
+		switch {
+		case err != nil:
+			verdict <- "read failed: " + err.Error()
+		case !bytes.Equal(got, request):
+			verdict <- "the request arrived altered or cut short"
+		default:
+			verdict <- ""
+			_, _ = server.Write([]byte("whole request received"))
+		}
+	}()
+
+	engine, err := NewConnEngine(ConnEngineConfig{
+		Wrap: func(inner net.Conn) (net.Conn, error) {
+			return tls.Client(inner, &tls.Config{InsecureSkipVerify: true}), nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewConnEngine failed: %v", err)
+	}
+	d := newDriver(engine, clientSide)
+	defer func() {
+		d.stop()
+		engine.Destroy()
+	}()
+
+	d.writeApp(t, request)
+	d.shutdownApp(t)
+	select {
+	case problem := <-verdict:
+		if problem != "" {
+			t.Fatalf("server: %s", problem)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the server never saw the end of the request")
+	}
+	if got := d.readApp(t, len("whole request received")); string(got) != "whole request received" {
+		t.Fatalf("answer = %q", got)
+	}
+}
+
+// The flag says exactly one thing: the application has closed and the write
+// loop has not carried that out yet. It is not there before the close, it is
+// there for as long as the handshake holds the loop up, and it goes once the
+// loop has put the application's last bytes where the host pulls from.
+func TestConnEngineReportsAppClosePendingUntilItsCloseIsCarriedOut(t *testing.T) {
+	release := make(chan struct{})
+	engine, err := NewConnEngine(ConnEngineConfig{
+		Wrap: identityWrap,
+		Handshake: func(net.Conn) error {
+			<-release
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewConnEngine failed: %v", err)
+	}
+	defer engine.Destroy()
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+
+	if _, err := engine.Push(SideApp, []byte("the last request")); err != nil {
+		t.Fatalf("push(app) failed: %v", err)
+	}
+	if flags := engine.PollState(); flags.Has(StateAppClosePending) {
+		t.Fatalf("state = %#x before the application closed, want no StateAppClosePending", uint32(flags))
+	}
+	if err := engine.Close(CloseApp); err != nil {
+		t.Fatalf("close(app) failed: %v", err)
+	}
+	flags := engine.PollState()
+	if !flags.Has(StateAppClosePending) {
+		t.Fatalf("state = %#x with the handshake still running, want StateAppClosePending", uint32(flags))
+	}
+	// The handshake is waiting on the peer, so the host has to go on reading
+	// it rather than park.
+	if flags.Has(StateBlocked) || !flags.Has(StateWantNetInput) {
+		t.Fatalf("state = %#x during the handshake, want StateWantNetInput and no StateBlocked", uint32(flags))
+	}
+
+	close(release)
+	deadline := time.Now().Add(2 * time.Second)
+	for engine.PollState().Has(StateAppClosePending) {
+		if time.Now().After(deadline) {
+			t.Fatal("StateAppClosePending never cleared once the handshake was done")
+		}
+		time.Sleep(drivePeriod)
+	}
+	out := make([]byte, 64)
+	n, err := engine.Pull(SideNet, out)
+	if err != nil || string(out[:n]) != "the last request" {
+		t.Fatalf("pull(net) = %q, %v once the flag cleared; want the whole request", out[:n], err)
+	}
+}
+
+// Once the peer has gone the host has nothing left to read, so an engine
+// still finishing has to say it is busy, or the host takes it for one that
+// wants nothing and can never finish.
+func TestConnEngineIsBlockedWhileFinishingAfterThePeerHasGone(t *testing.T) {
+	release := make(chan struct{})
+	engine, err := NewConnEngine(ConnEngineConfig{
+		Wrap: func(inner net.Conn) (net.Conn, error) { return &stallingConn{Conn: inner, release: release}, nil },
+	})
+	if err != nil {
+		t.Fatalf("NewConnEngine failed: %v", err)
+	}
+	defer engine.Destroy()
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for !engine.PollState().Has(StateEstablished) {
+		if time.Now().After(deadline) {
+			t.Fatal("the engine never reported itself established")
+		}
+		time.Sleep(drivePeriod)
+	}
+	if _, err := engine.Push(SideApp, []byte("tail")); err != nil {
+		t.Fatalf("push(app) failed: %v", err)
+	}
+	if err := engine.Close(CloseNet | CloseApp); err != nil {
+		t.Fatalf("close failed: %v", err)
+	}
+	if flags := engine.PollState(); !flags.Has(StateAppClosePending) || !flags.Has(StateBlocked) {
+		t.Fatalf("state = %#x with the writer busy and the peer gone, want StateAppClosePending and StateBlocked", uint32(flags))
+	}
+
+	close(release)
+	deadline = time.Now().Add(2 * time.Second)
+	for engine.PollState().Has(StateAppClosePending) {
+		if time.Now().After(deadline) {
+			t.Fatal("StateAppClosePending never cleared once the writer moved on")
+		}
+		time.Sleep(drivePeriod)
+	}
+	out := make([]byte, 16)
+	if n, _ := engine.Pull(SideNet, out); string(out[:n]) != "tail" {
+		t.Fatalf("pull(net) = %q, want \"tail\"", out[:n])
+	}
+}
+
+// A close the engine can no longer carry out is a failure, and FATAL is how
+// the host hears about it. The flag must not outlive it and keep the host
+// waiting for something that will not come.
+func TestConnEngineAppClosePendingEndsWithAFailedHandshake(t *testing.T) {
+	release := make(chan struct{})
+	engine, err := NewConnEngine(ConnEngineConfig{
+		Wrap: identityWrap,
+		Handshake: func(net.Conn) error {
+			<-release
+			return errors.New("no common cipher")
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewConnEngine failed: %v", err)
+	}
+	defer engine.Destroy()
+	// Destroy joins the handshake, so it must not be left waiting when an
+	// assertion ends the test early.
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+
+	if err := engine.Close(CloseApp); err != nil {
+		t.Fatalf("close(app) failed: %v", err)
+	}
+	if flags := engine.PollState(); !flags.Has(StateAppClosePending) {
+		t.Fatalf("state = %#x, want StateAppClosePending during the handshake", uint32(flags))
+	}
+	close(release)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		flags := engine.PollState()
+		if flags.Has(StateFatal) {
+			if flags.Has(StateAppClosePending) {
+				t.Fatalf("state = %#x, want StateAppClosePending gone with the failure", uint32(flags))
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the failed handshake never showed up as StateFatal")
+		}
+		time.Sleep(drivePeriod)
 	}
 }
 

@@ -145,14 +145,16 @@ pub fn scenarios() -> Vec<Scenario> {
                     behaviour,
                 ))
             });
-            if behaviour.name == behaviours::HALF_CLOSE_TAIL.name {
+            if behaviour.name == behaviours::HALF_CLOSE_TAIL.name
+                && server != ShadowTlsServer::Original
+            {
                 scenario = scenario.known_defect(
-                    "the host shuts down the socket's sending side as soon as the application \
-                     half-closes, even while the engine is still handshaking or still has \
-                     application input it has not encoded yet. ShadowTLS's handshake is a \
-                     round trip through the real site, so a request written and half-closed \
-                     at once is lost with the rest of the handshake (`transfer err=Broken \
-                     pipe`). An engine has no way to tell the host it is not finished yet",
+                    "upstream, not leaf: sing-shadowtls, which sing-box and mihomo both serve \
+                     ShadowTLS with, answers the end of the client's stream with a TLS alert \
+                     (verifiedConn.Read calls sendAlert on EOF) written into the download, \
+                     and a client stops reading at the alert. So a half-closed client loses \
+                     whatever the server had still to send. The request itself now arrives \
+                     whole, and the original shadow-tls server passes this case",
                 );
             }
             scenarios.push(scenario);

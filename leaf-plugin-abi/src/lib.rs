@@ -132,7 +132,8 @@ pub const PLUGIN_ABI_MAJOR: u32 = 2;
 /// informational only. Appending a field bumps it.
 ///
 /// 1 added [`PluginDescriptor::flags`].
-pub const PLUGIN_ABI_MINOR: u32 = 1;
+/// 2 added [`STREAM_ENGINE_STATE_APP_CLOSE_PENDING`].
+pub const PLUGIN_ABI_MINOR: u32 = 2;
 
 /// [`PluginDescriptor::flags`]: this plugin embeds a language runtime and must
 /// never be unmapped.
@@ -261,9 +262,27 @@ pub const STREAM_ENGINE_STATE_FATAL: u32 = 1 << 7;
 /// waits to be woken. An engine that is merely waiting for the peer reports
 /// [`STREAM_ENGINE_STATE_WANT_NET_INPUT`] instead.
 pub const STREAM_ENGINE_STATE_BLOCKED: u32 = 1 << 8;
+/// The application has closed its side, and the engine has not yet put out
+/// everything that belongs before the end of the stream: application input it
+/// has not encoded, a handshake that has to finish first, or its protocol's
+/// own end-of-stream message.
+///
+/// A host that sees it keeps the socket's sending side open, and goes on
+/// driving the engine as the other flags ask -- reading the peer for
+/// [`STREAM_ENGINE_STATE_WANT_NET_INPUT`], waiting to be woken for
+/// [`STREAM_ENGINE_STATE_BLOCKED`] -- until the engine clears it and its
+/// network output has been written. Without it the host shuts the sending
+/// side down as soon as `close` with [`STREAM_ENGINE_CLOSE_APP`] returns, and
+/// whatever the engine produces after that has nowhere to go.
+///
+/// Set it only between that `close` and the moment the last of the output is
+/// ready to pull. A host older than minor 2 ignores the bit, which leaves it
+/// where every host was before.
+pub const STREAM_ENGINE_STATE_APP_CLOSE_PENDING: u32 = 1 << 9;
 
 /// Passed to `close`: the application has finished writing, so the engine
-/// should emit whatever its protocol uses to say so.
+/// should emit whatever its protocol uses to say so -- after anything it still
+/// holds, reporting [`STREAM_ENGINE_STATE_APP_CLOSE_PENDING`] until then.
 pub const STREAM_ENGINE_CLOSE_APP: u32 = 1 << 0;
 /// Passed to `close`: the socket reached end of file, so nothing more will
 /// arrive from the peer.

@@ -320,6 +320,35 @@ func TestBulkInBothDirections(t *testing.T) {
 	}
 }
 
+// A request written and half-closed at once, before the borrowed handshake has
+// even begun: the shape of an upload whose length is the connection. The
+// request can only be encoded once the handshake with the real site is done,
+// a round trip later, so a host that ended the socket's sending side as soon
+// as the application closed lost it with the rest of the handshake ("transfer
+// err=Broken pipe" against every server). The engine has to hold the host's
+// shutdown off until the request is out, and the echo has to come back whole.
+func TestHalfCloseRightAfterTheRequest(t *testing.T) {
+	args, password := argsFor(t, map[string]any{"fingerprint": "chrome"})
+	server := startShadowServer(t, password, startSite(t, siteOptions{}), true)
+	c := dial(t, server.addr(), args)
+
+	payload := make([]byte, 64<<10)
+	_, _ = rand.Read(payload)
+	if err := c.driver.Write(payload, step); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if err := c.driver.ShutdownApp(step); err != nil {
+		t.Fatalf("half close: %v", err)
+	}
+	got, err := c.driver.ReadToEnd(step)
+	if err != nil {
+		t.Fatalf("read after the half close: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("echoed %d of %d bytes after the half close", len(got), len(payload))
+	}
+}
+
 // A HelloRetryRequest means two ServerHellos, and the HMAC chain has to be
 // seeded from the first: the case sing-shadowtls fixed in May 2026, and the
 // one most likely to differ between implementations.

@@ -42,8 +42,9 @@
  * never participate in the compatibility decision -- a peer discovers which
  * trailing fields exist from each struct's `size` field, not from this number. */
 #define LEAF_PLUGIN_ABI_MAJOR 2
-/* 1 added PluginDescriptor::flags. */
-#define LEAF_PLUGIN_ABI_MINOR 1
+/* 1 added PluginDescriptor::flags.
+ * 2 added LEAF_STREAM_ENGINE_STATE_APP_CLOSE_PENDING. */
+#define LEAF_PLUGIN_ABI_MINOR 2
 /* Status codes. Every entry that returns leaf_engine_status_t returns OK or one
  * of the negative values, with detail left for get_last_error.
  *
@@ -131,8 +132,23 @@
  * and will call leaf_host_wake_fn once that changes. An engine merely waiting
  * for the peer reports LEAF_STREAM_ENGINE_STATE_WANT_NET_INPUT instead. */
 #define LEAF_STREAM_ENGINE_STATE_BLOCKED (1U << 8)
+/* The application has closed its side, and the engine has not yet put out
+ * everything that belongs before the end of the stream: application input it
+ * has not encoded, a handshake that has to finish first, or its protocol's own
+ * end-of-stream message. A host that sees it keeps the socket's sending side
+ * open, and goes on driving the engine as the other flags ask, until the
+ * engine clears it and its network output has been written.
+ *
+ * Set it only between close(APP) and the moment the last of that output is
+ * ready to pull, and wake the host when clearing it is what an engine waiting
+ * on work of its own (BLOCKED) was waiting for. A host that predates it
+ * ignores the bit and shuts the sending side down at once, which is what every
+ * host did before minor 2. */
+#define LEAF_STREAM_ENGINE_STATE_APP_CLOSE_PENDING (1U << 9)
 /* Passed to close: APP means the application has finished writing, so the
- * engine should emit whatever its protocol uses to say so; NET means the socket
+ * engine should emit whatever its protocol uses to say so -- once anything it
+ * still holds has gone out ahead of it, which is what
+ * LEAF_STREAM_ENGINE_STATE_APP_CLOSE_PENDING is for; NET means the socket
  * reached end of file and nothing more will arrive from the peer. */
 #define LEAF_STREAM_ENGINE_CLOSE_APP (1U << 0)
 #define LEAF_STREAM_ENGINE_CLOSE_NET (1U << 1)
@@ -283,7 +299,9 @@ typedef struct StreamEnginePlugin {
         size_t* produced);
     /* Tells the engine one or both sides are finished, as a bitmask of
      * LEAF_STREAM_ENGINE_CLOSE_*. The engine may still have output afterwards,
-     * such as a close notify record, and the host still drains it. */
+     * such as a close notify record, and the host still drains it. An engine
+     * that cannot produce all of it yet reports
+     * LEAF_STREAM_ENGINE_STATE_APP_CLOSE_PENDING until it can. */
     leaf_engine_status_t (*close)(void* instance, leaf_stream_close_flags_t close_flags);
     leaf_engine_status_t (*get_last_error)(
         void* instance,

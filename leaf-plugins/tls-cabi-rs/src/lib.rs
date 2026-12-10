@@ -41,7 +41,8 @@ use leaf_plugin_abi::{
     StreamEnginePlugin, ENGINE_STATUS_INVALID_ARGUMENT, ENGINE_STATUS_OK,
     ENGINE_STATUS_PLUGIN_FAILURE, LOG_LEVEL_DEBUG, LOG_LEVEL_ERROR, LOG_LEVEL_INFO,
     PLUGIN_ABI_MAJOR, PLUGIN_ABI_MINOR, STREAM_CONNECT_TYPE_NEXT, STREAM_ENGINE_CLOSE_APP,
-    STREAM_ENGINE_CLOSE_NET, STREAM_ENGINE_STATE_ESTABLISHED, STREAM_ENGINE_STATE_FATAL,
+    STREAM_ENGINE_CLOSE_NET, STREAM_ENGINE_STATE_APP_CLOSE_PENDING, STREAM_ENGINE_STATE_ESTABLISHED,
+    STREAM_ENGINE_STATE_FATAL,
     STREAM_ENGINE_STATE_HANDSHAKING, STREAM_ENGINE_STATE_HAS_APP_OUTPUT,
     STREAM_ENGINE_STATE_HAS_NET_OUTPUT, STREAM_ENGINE_STATE_PEER_CLOSED,
     STREAM_ENGINE_STATE_WANT_APP_INPUT, STREAM_ENGINE_STATE_WANT_NET_INPUT, STREAM_SIDE_APP,
@@ -132,6 +133,10 @@ struct TlsEngineState {
     pending_app_input: BytesMut,
     pending_app_output: BytesMut,
     app_closed: bool,
+    /// The application has closed, but its close notify has to wait: it goes
+    /// out after everything the application wrote, and that cannot be
+    /// encrypted until the handshake is done.
+    close_notify_pending: bool,
     net_closed: bool,
     peer_closed: bool,
     fatal: bool,
@@ -544,6 +549,7 @@ unsafe fn push_net_input_impl(
             format!("write pending app input failed: {}", err),
         )
     })?;
+    finish_app_close(state)?;
     Ok(())
 }
 
@@ -612,6 +618,26 @@ unsafe fn pull_net_output_impl(
             format!("collect tls output failed: {}", err),
         )
     })?;
+    // Taking rustls's output is what makes room for input it refused before,
+    // and once the application has closed nothing else would offer it again:
+    // no more pushes are coming.
+    if !state.conn.is_handshaking() && !state.pending_app_input.is_empty() {
+        write_pending_app(state).map_err(|err| {
+            mark_fatal(
+                state,
+                ENGINE_STATUS_PLUGIN_FAILURE,
+                format!("write pending app input failed: {}", err),
+            )
+        })?;
+        collect_pending_net(state).map_err(|err| {
+            mark_fatal(
+                state,
+                ENGINE_STATUS_PLUGIN_FAILURE,
+                format!("collect tls output failed: {}", err),
+            )
+        })?;
+    }
+    finish_app_close(state)?;
     let to_copy = state.pending_net.len().min(output_cap);
     if to_copy > 0 {
         let output = std::slice::from_raw_parts_mut(output, output_cap);
@@ -631,18 +657,14 @@ unsafe fn close_impl(instance: *mut c_void, close_flags: u32) -> std::result::Re
     let state = &mut *(instance as *mut TlsEngineState);
     if (close_flags & STREAM_ENGINE_CLOSE_APP) != 0 && !state.app_closed {
         state.app_closed = true;
-        state.logger.log(
-            LOG_LEVEL_DEBUG,
-            "closing application input and sending close_notify",
-        );
-        state.conn.send_close_notify();
-        collect_pending_net(state).map_err(|err| {
-            mark_fatal(
-                state,
-                ENGINE_STATUS_PLUGIN_FAILURE,
-                format!("collect close_notify output failed: {}", err),
-            )
-        })?;
+        state.close_notify_pending = true;
+        finish_app_close(state)?;
+        if state.close_notify_pending {
+            state.logger.log(
+                LOG_LEVEL_DEBUG,
+                "closing application input; close_notify waits for the handshake",
+            );
+        }
     }
     if (close_flags & STREAM_ENGINE_CLOSE_NET) != 0 {
         state.net_closed = true;
@@ -696,6 +718,7 @@ unsafe fn create_state(
         pending_app_input: BytesMut::new(),
         pending_app_output: BytesMut::new(),
         app_closed: false,
+        close_notify_pending: false,
         net_closed: false,
         peer_closed: false,
         fatal: false,
@@ -780,6 +803,35 @@ fn collect_pending_net(state: &mut TlsEngineState) -> Result<()> {
     Ok(())
 }
 
+/// Sends the close notify the application's close asked for, once it can go
+/// out after everything the application wrote.
+///
+/// rustls sends a close notify the moment it is asked, handshake or not, and
+/// holds the plaintext written during the handshake until the handshake is
+/// done. Asked mid-handshake, it would put the end of the stream in front of
+/// the request: the server sees the connection close before a byte of it. So
+/// the close waits for the handshake, and for whatever input rustls has not
+/// taken yet, and the engine reports `STREAM_ENGINE_STATE_APP_CLOSE_PENDING`
+/// meanwhile so that the host keeps the socket open for it.
+fn finish_app_close(state: &mut TlsEngineState) -> std::result::Result<(), i32> {
+    if !state.close_notify_pending
+        || state.conn.is_handshaking()
+        || !state.pending_app_input.is_empty()
+    {
+        return Ok(());
+    }
+    state.close_notify_pending = false;
+    state.logger.log(LOG_LEVEL_DEBUG, "sending close_notify");
+    state.conn.send_close_notify();
+    collect_pending_net(state).map_err(|err| {
+        mark_fatal(
+            state,
+            ENGINE_STATUS_PLUGIN_FAILURE,
+            format!("collect close_notify output failed: {}", err),
+        )
+    })
+}
+
 fn write_pending_app(state: &mut TlsEngineState) -> Result<()> {
     while !state.pending_app_input.is_empty() {
         let written = state.conn.writer().write(&state.pending_app_input)?;
@@ -815,7 +867,12 @@ fn build_state_flags(state: &TlsEngineState) -> u32 {
     if !state.net_closed {
         flags |= STREAM_ENGINE_STATE_WANT_NET_INPUT;
     }
-    if !state.pending_net.is_empty() || state.conn.wants_write() {
+    // Input rustls had no room for counts as output too: a pull is what
+    // writes it.
+    if !state.pending_net.is_empty()
+        || state.conn.wants_write()
+        || (!state.conn.is_handshaking() && !state.pending_app_input.is_empty())
+    {
         flags |= STREAM_ENGINE_STATE_HAS_NET_OUTPUT;
     }
     if !state.pending_app_output.is_empty() {
@@ -828,6 +885,11 @@ fn build_state_flags(state: &TlsEngineState) -> u32 {
     }
     if state.peer_closed {
         flags |= STREAM_ENGINE_STATE_PEER_CLOSED;
+    }
+    // Waiting on the peer for the rest of the handshake, which
+    // WANT_NET_INPUT already asks the host for.
+    if state.close_notify_pending && !state.fatal {
+        flags |= STREAM_ENGINE_STATE_APP_CLOSE_PENDING;
     }
 
     flags
@@ -1021,5 +1083,177 @@ mod tests {
             .unwrap();
         }
         assert_eq!(&s_to_c[..produced], b"hello back");
+    }
+
+    fn state_flags(client: &mut TlsEngineState) -> u32 {
+        let mut flags = 0u32;
+        unsafe { poll_state_impl(client as *mut _ as *mut c_void, &mut flags).unwrap() };
+        flags
+    }
+
+    /// Pulls everything the client has for the wire, as the host does.
+    fn pull_net(client: &mut TlsEngineState) -> Vec<u8> {
+        let mut wire = Vec::new();
+        let mut buf = vec![0u8; 16 * 1024];
+        while state_flags(client) & STREAM_ENGINE_STATE_HAS_NET_OUTPUT != 0 {
+            let mut produced = 0usize;
+            unsafe {
+                pull_net_output_impl(
+                    client as *mut _ as *mut c_void,
+                    buf.as_mut_ptr(),
+                    buf.len(),
+                    &mut produced,
+                )
+                .unwrap()
+            };
+            if produced == 0 {
+                break;
+            }
+            wire.extend_from_slice(&buf[..produced]);
+        }
+        wire
+    }
+
+    fn push_net(client: &mut TlsEngineState, input: &[u8]) {
+        let mut consumed = 0usize;
+        let mut rest = input;
+        while !rest.is_empty() {
+            unsafe {
+                push_net_input_impl(
+                    client as *mut _ as *mut c_void,
+                    rest.as_ptr(),
+                    rest.len(),
+                    &mut consumed,
+                )
+                .unwrap()
+            };
+            rest = &rest[consumed..];
+        }
+    }
+
+    /// Feeds the server what the client sent, and returns the server's answer
+    /// and the plaintext it has read, with whether it saw a clean end.
+    fn server_takes(server: &mut ServerConnection, wire: &[u8]) -> (Vec<u8>, Vec<u8>, bool) {
+        let mut cursor = Cursor::new(wire);
+        let mut plain = Vec::new();
+        let mut ended = false;
+        let mut scratch = [0u8; 4096];
+        loop {
+            // Read as it arrives: rustls bounds the plaintext it holds.
+            loop {
+                match server.reader().read(&mut scratch) {
+                    Ok(0) => {
+                        ended = true;
+                        break;
+                    }
+                    Ok(n) => plain.extend_from_slice(&scratch[..n]),
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(err) => panic!("server plaintext read failed: {}", err),
+                }
+            }
+            if ended || (cursor.position() as usize) >= wire.len() {
+                break;
+            }
+            server.read_tls(&mut cursor).unwrap();
+            server.process_new_packets().unwrap();
+        }
+        let mut answer = Vec::new();
+        while server.wants_write() {
+            server.write_tls(&mut answer).unwrap();
+        }
+        (answer, plain, ended)
+    }
+
+    /// A request written and closed during the handshake. rustls holds the
+    /// plaintext until the handshake is done but sends a close notify at
+    /// once, so closing straight away put the end of the stream in front of
+    /// the request. The close notify has to wait, the engine has to say it is
+    /// waiting, and the server has to read the whole request and then a clean
+    /// end.
+    #[test]
+    fn a_close_during_the_handshake_waits_for_the_request() {
+        let mut client = unsafe { new_state() };
+        let mut server = build_server().unwrap();
+
+        let hello = pull_net(&mut client);
+        assert!(!hello.is_empty(), "client should emit ClientHello");
+
+        let request = b"the whole request".repeat(4096);
+        let mut consumed = 0usize;
+        unsafe {
+            push_app_input_impl(
+                &mut client as *mut _ as *mut c_void,
+                request.as_ptr(),
+                request.len(),
+                &mut consumed,
+            )
+            .unwrap();
+            close_impl(&mut client as *mut _ as *mut c_void, STREAM_ENGINE_CLOSE_APP).unwrap();
+        }
+        assert_eq!(consumed, request.len());
+        let flags = state_flags(&mut client);
+        assert_ne!(
+            flags & STREAM_ENGINE_STATE_APP_CLOSE_PENDING,
+            0,
+            "state {flags:#06x} mid-handshake, want APP_CLOSE_PENDING"
+        );
+        assert_ne!(flags & STREAM_ENGINE_STATE_WANT_NET_INPUT, 0);
+
+        let mut received = Vec::new();
+        let mut ended = false;
+        let mut to_server = hello;
+        for _ in 0..16 {
+            let (answer, plain, end) = server_takes(&mut server, &to_server);
+            received.extend_from_slice(&plain);
+            ended |= end;
+            if !answer.is_empty() {
+                push_net(&mut client, &answer);
+            }
+            to_server = pull_net(&mut client);
+            if to_server.is_empty() && answer.is_empty() {
+                break;
+            }
+        }
+        let (_, plain, end) = server_takes(&mut server, &to_server);
+        received.extend_from_slice(&plain);
+        ended |= end;
+
+        assert_eq!(
+            state_flags(&mut client) & STREAM_ENGINE_STATE_APP_CLOSE_PENDING,
+            0,
+            "the close notify is still waiting after the handshake"
+        );
+        assert_eq!(received.len(), request.len(), "the server read only part of the request");
+        assert!(received == request, "the request arrived altered");
+        assert!(ended, "the server never saw the close notify");
+    }
+
+    /// A close once the handshake is done has nothing to wait for: the close
+    /// notify goes at once and the flag never shows.
+    #[test]
+    fn a_close_after_the_handshake_is_immediate() {
+        let mut client = unsafe { new_state() };
+        let mut server = build_server().unwrap();
+        let mut to_server = pull_net(&mut client);
+        for _ in 0..16 {
+            let (answer, _, _) = server_takes(&mut server, &to_server);
+            if !answer.is_empty() {
+                push_net(&mut client, &answer);
+            }
+            to_server = pull_net(&mut client);
+            if !client.conn.is_handshaking() && to_server.is_empty() {
+                break;
+            }
+        }
+        let _ = server_takes(&mut server, &to_server);
+        assert!(!client.conn.is_handshaking());
+
+        unsafe {
+            close_impl(&mut client as *mut _ as *mut c_void, STREAM_ENGINE_CLOSE_APP).unwrap();
+        }
+        assert_eq!(state_flags(&mut client) & STREAM_ENGINE_STATE_APP_CLOSE_PENDING, 0);
+        let (_, plain, ended) = server_takes(&mut server, &pull_net(&mut client));
+        assert!(plain.is_empty());
+        assert!(ended, "the server never saw the close notify");
     }
 }

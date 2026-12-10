@@ -81,7 +81,17 @@ contains no call into Go: it waits on a flag that Go sets from its own thread.
 `CloseWrite` on the wrapped conn if it has one -- `*tls.Conn` does -- and goes
 on reading until the peer ends too, which is what the host's half close means.
 A conn without it is closed whole: the best a protocol with no half close, such
-as AnyTLS, can do.
+as AnyTLS, can do. Either way the write loop carries the close out only after
+the handshake and after everything the application wrote, so until it has,
+`ConnEngine` reports `StateAppClosePending` (ABI minor 2) and the host keeps the
+socket's sending side open for it. A request written and closed at once,
+mid-handshake, would otherwise be lost with the rest of the handshake.
+
+An engine of your own that can be closed before it has produced everything --
+input it took during a handshake, an end-of-stream message that has to follow
+the data -- reports the same flag from `Close(CloseApp)` until that output is
+ready to pull, and wakes the host when it clears. `enginetest.Driver.ShutdownApp`
+closes the way the host does, so a plugin's own tests can check it.
 
 **host_ctx.** The host's context pointer is opaque, and leaf puts an instance
 number in it rather than an address. The SDK holds it as an integer throughout
