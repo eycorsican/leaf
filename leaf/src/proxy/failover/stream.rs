@@ -164,14 +164,12 @@ impl OutboundStreamHandler for Handler {
                     a.tag()
                 );
                 // TODO Remove the entry immediately if timeout or fail?
-                if let Ok(Ok(v)) = timeout(
-                    Duration::from_secs(self.fail_timeout as u64),
-                    a.stream()?.handle(
-                        sess,
-                        None,
-                        connect_stream_outbound(sess, self.dns_client.clone(), a).await?,
-                    ),
-                )
+                // A failure here, connecting included, falls through to the
+                // other actors rather than failing the request.
+                if let Ok(Ok(v)) = timeout(Duration::from_secs(self.fail_timeout as u64), async {
+                    let stream = connect_stream_outbound(sess, self.dns_client.clone(), a).await?;
+                    a.stream()?.handle(sess, None, stream).await
+                })
                 .await
                 {
                     return Ok(v);
