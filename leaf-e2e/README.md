@@ -131,7 +131,7 @@ cargo test -p leaf-e2e --test e2e -- --strict --no-tag soak --no-tag go
 # The host's own tests and each plugin's, without `make`:
 cargo test -p leaf --features plugin --lib
 cargo test -p leaf-plugin-abi
-cargo test -p tls-cabi-rs -p shadowsocks-cabi-rs
+cargo test -p tls-cabi-rs -p shadowsocks-cabi-rs -p null-cabi-rs
 ```
 
 If a toolchain is missing, drop its lane rather than the `--strict`: for
@@ -152,10 +152,12 @@ output.
 | Flag | Environment | Meaning |
 | --- | --- | --- |
 | `--strict` | `LEAF_E2E_STRICT=1` | A case skipped for a missing fixture fails instead |
-| `--tag <t>` / `--no-tag <t>` | -- | Select by label: `native`, `plugin`, `go`, `cc`, `zig`, `differential`, `perf`, `hostile`, `cli`, `stress`, `soak`, `fetch`, `slow` |
+| `--tag <t>` / `--no-tag <t>` | -- | Select by label: `native`, `plugin`, `go`, `cc`, `zig`, `differential`, `perf`, `hostile`, `cli`, `stress`, `soak`, `fetch`, `slow`, `interop` |
 | -- | `TCP_INBOUND_ABORT_ON_CLOSE` | leaf's own option, inherited by the nodes a case starts. Turning it on runs the suite against inbound sockets that are reset rather than closed |
 | -- | `LEAF_CONFORMANCE_DESCRIPTOR` | Which descriptor the conformance plugin publishes; set per case, not by hand |
 | `--timeout-scale <f>` | `LEAF_E2E_TIMEOUT_SCALE` | Multiplies every deadline; for slow or sanitized runs |
+| -- | `TCP_FIRST_PAYLOAD_WAIT`, `LINK_BUFFER_SIZE` | leaf's own options, which the suite sets to `false` and `32` -- no wait for the first payload, and the relay buffer sing-box uses -- unless the environment already sets them |
+| -- | `LEAF_E2E_STRESS_JOBS` | How many `stress` cases run at once (default 2), whatever `--test-threads` says: more of them exhaust loopback ports on macOS |
 | `--in-process` | `LEAF_E2E_IN_PROCESS=1` | Runs cases in the harness process, for a debugger; use with `--test-threads 1` |
 | -- | `LEAF_E2E_BULK_BYTES` | How much the bulk behaviour moves (default 4 MiB). Raise it for a soak run |
 | -- | `LEAF_E2E_LOG_LEVEL` | The level nodes log at (default `trace`). The bulk and load cases turn it down themselves |
@@ -260,6 +262,46 @@ ten-second idle timeout. Both were measured here before they were fixed --
 one carrying 92. Integrity is the differential behaviours' job, and they check
 every byte.
 
+The meters and the loads run over a few candidates, not every one: one protocol
+plugin (`shadowsocks`), one transport (`tls-chain/tls-cabi-rs`), one with no
+runtime of its own (`socks5/c`), and the chain that is Go end to end
+(`tls-chain/all-go`). Then four kinds that exist only to be measured:
+
+* **`null/rs` and `null/go`** put a plugin with no protocol at all --
+  `leaf-plugins/null-cabi-rs` and `null-cabi-go` -- in front of a native
+  shadowsocks outbound. What they cost is what the boundary costs, without a
+  protocol, and on Go, what bridging into the Go runtime adds through the SDK's
+  `ConnEngine`, which every Go plugin that ships is built on.
+* **`anytls` and `shadowtls`** have no native counterpart in leaf, so their
+  `Native` side is sing-box as the client: the same Go implementation, run on
+  its own. Their server is anytls-go and sing-box respectively, the same for
+  both sides. sing-box runs as a process of its own, so `cpu-cost` adds its
+  processor time to the case's. These candidates run no differential
+  behaviours -- agreeing with sing-box is `interop/`'s question -- and their
+  meters run only in a release build (`cargo test --release`): from a debug
+  build they would compare the optimiser, and they report as ignored there.
+  Because they need sing-box built, they are tagged `interop` too.
+* **`trojan-tls`** is the Go trojan plugin over the Go TLS plugin against
+  sing-box as the client, to one sing-box server. `tls-chain/all-go` sets the
+  same plugins against leaf's native outbounds: that shows they behave alike,
+  but what Go costs next to Rust says nothing about whether a Go plugin is any
+  good. Judge a plugin by the implementation it was made from, in the language
+  it is written in.
+* **`calibration/shadowsocks`** has no plugin at all: leaf's native shadowsocks
+  client against sing-box's, to the same sing-box server. It is the yardstick
+  for those against sing-box -- what leaf itself costs next to sing-box, so that
+  a gap there can be split into what the plugin adds and what leaf would cost
+  without it. Release builds only, like them.
+
+A release build moves 32 MiB per single-stream meter rather than 4: at
+gigabytes a second, 4 MiB is a few milliseconds, and its start is most of
+what gets measured. `downlink` starts its clock at the first byte, not at the
+connect, because leaf's shadowsocks and trojan outbounds wait up to 10 ms for
+the application's first bytes before sending their request; that is a latency,
+and in a transfer of a few milliseconds it would read as a fraction of the
+throughput. Run these cases one at a time (`--test-threads 1`) for numbers
+worth comparing: side by side they measure each other.
+
 Every meter also writes what it measured -- both sides, every repetition, the
 ratio and the budget -- to `meters.json` in the case's artifact directory. The
 ratio is what fails a build; the file is what tells anyone looking whether both
@@ -295,6 +337,11 @@ Two things the load generator does deliberately, both learned the hard way:
   every connection, both leaf nodes run in the case's process, and the default
   soft limit on a Mac is 256. A case that asked for more than fits is told what
   it got, in the line it prints.
+
+For the same reason the runner lets at most two `stress` cases run at once,
+whatever `--test-threads` says (`LEAF_E2E_STRESS_JOBS` changes it): eight
+storms at once run a Mac out of ephemeral ports, and the native side fails
+first.
 
 A load that opens a connection per iteration is judged on completing 99% of
 them rather than all of them: hundreds of arrivals a second through two leaf

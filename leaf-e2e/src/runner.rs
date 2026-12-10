@@ -17,7 +17,7 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
@@ -197,6 +197,8 @@ fn run_suite() -> ! {
         selected
             .iter()
             .filter(|scenario| !args.is_filtered_out(&placeholder_trial(scenario)))
+            // A case this build skips needs nothing built for it.
+            .filter(|scenario| scenario.skip.is_none())
             .flat_map(|scenario| scenario.needs.iter().copied())
             .collect()
     };
@@ -217,6 +219,9 @@ fn run_suite() -> ! {
         // one, they have to be applied here -- once, before any case starts, so
         // that concurrent cases do not race to set them.
         for (key, value) in fixture_env.iter() {
+            std::env::set_var(key, value);
+        }
+        for (key, value) in leaf_test_defaults() {
             std::env::set_var(key, value);
         }
     }
@@ -246,6 +251,9 @@ fn trial_for(
     let kind = scenario.kind;
     let name = scenario.id.clone();
     Trial::ignorable_test(name, move || {
+        if let Some(reason) = &scenario.skip {
+            return Ok(Completion::ignored_with(reason.clone()));
+        }
         if let Some(reason) = unmet {
             return if opts.strict {
                 Err(Failed::from(format!("{} (--strict)", reason)))
@@ -253,6 +261,8 @@ fn trial_for(
                 Ok(Completion::ignored_with(reason))
             };
         }
+        // Waiting for a slot happens here, before the case's clock starts.
+        let _slot = scenario.has_tag(Tag::Stress).then(StressSlot::take);
         let outcome = if opts.in_process {
             run_here(&scenario)
         } else {
@@ -279,6 +289,71 @@ fn trial_for(
         }
     })
     .with_kind(kind)
+}
+
+/// leaf options the suite runs with unless the environment it was started in
+/// says otherwise. Not leaf's defaults, which are chosen for the platforms leaf
+/// ships on: these make a leaf node comparable with the client it is measured
+/// against.
+///
+/// * `TCP_FIRST_PAYLOAD_WAIT=false`: the request header goes out at once
+///   rather than after up to 10 ms waiting for the application. sing-box does
+///   not wait, and a 10 ms pause in a transfer of a few milliseconds is most
+///   of what a meter would see.
+/// * `LINK_BUFFER_SIZE=32`: the relay buffer sing-box's standard build uses
+///   (its iOS build uses 16), whatever leaf's default for this platform is.
+const LEAF_TEST_DEFAULTS: &[(&str, &str)] = &[
+    ("TCP_FIRST_PAYLOAD_WAIT", "false"),
+    ("LINK_BUFFER_SIZE", "32"),
+];
+
+/// The [`LEAF_TEST_DEFAULTS`] the environment does not already set.
+fn leaf_test_defaults() -> impl Iterator<Item = (&'static str, &'static str)> {
+    LEAF_TEST_DEFAULTS
+        .iter()
+        .copied()
+        .filter(|(key, _)| std::env::var_os(key).is_none())
+}
+
+/// How many stress cases may run at once, whatever `--test-threads` says.
+pub const ENV_STRESS_JOBS: &str = "LEAF_E2E_STRESS_JOBS";
+const STRESS_JOBS: usize = 2;
+
+/// One of the few places a stress case may run in.
+///
+/// Each of them opens hundreds of loopback connections, and every connection
+/// closed leaves a port in TIME_WAIT for a while. Run eight of them at once on
+/// macOS, with sixteen thousand ephemeral ports and thirty seconds of
+/// TIME_WAIT, and connects start failing with "can't assign requested
+/// address" -- on the native side as often as the plugin one, which is how a
+/// run says the load, not the code, is at fault. The cases are about what a
+/// plugin does under load, not about how many loads one machine can take.
+struct StressSlot;
+
+static STRESS_RUNNING: Mutex<usize> = Mutex::new(0);
+static STRESS_FREED: Condvar = Condvar::new();
+
+impl StressSlot {
+    fn take() -> Self {
+        let limit = std::env::var(ENV_STRESS_JOBS)
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .filter(|limit| *limit > 0)
+            .unwrap_or(STRESS_JOBS);
+        let mut running = STRESS_RUNNING.lock().unwrap();
+        while *running >= limit {
+            running = STRESS_FREED.wait(running).unwrap();
+        }
+        *running += 1;
+        StressSlot
+    }
+}
+
+impl Drop for StressSlot {
+    fn drop(&mut self) {
+        *STRESS_RUNNING.lock().unwrap() -= 1;
+        STRESS_FREED.notify_one();
+    }
 }
 
 /// Spawns one case as a child process and reports what became of it.
@@ -313,6 +388,9 @@ fn run_in_child(
         .stdout(Stdio::from(File::create(&stdout_path)?))
         .stderr(Stdio::from(File::create(&stderr_path)?));
     for (key, value) in fixture_env {
+        command.env(key, value);
+    }
+    for (key, value) in leaf_test_defaults() {
         command.env(key, value);
     }
     // Scenario environment last, so a case can override a default.

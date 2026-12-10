@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::behaviours;
 use crate::client::Socks5;
@@ -26,8 +26,9 @@ use crate::meters;
 use crate::net;
 use crate::node::{cfg, Node, ENV_LOG_LEVEL};
 use crate::scenario::{boxed, Scenario, Tag};
-use crate::servers::Origin;
+use crate::servers::{Origin, TlsSite};
 use crate::tls;
+use crate::upstream::{AnytlsServer, ShadowTlsServer, ShadowTlsSetup, UpstreamServer};
 
 const SS_METHOD: &str = "aes-128-gcm";
 const SS_PASSWORD: &str = "e2e-password";
@@ -79,12 +80,17 @@ pub(crate) enum Suite {
     /// handshake is authenticated, where the rest of the suite would re-test
     /// the same data path.
     Handshake,
+    /// None of the behaviours: only the cost meters and the loads. For a
+    /// candidate measured against another project's client, where agreeing
+    /// with it is the interop suite's question and not this one's -- and
+    /// where that client has quirks of its own a comparison would report.
+    MeasureOnly { datagrams: bool },
 }
 
 impl Suite {
     /// Whether this candidate's plugin registers a datagram engine at all.
     pub(crate) fn carries_datagrams(self) -> bool {
-        matches!(self, Suite::Full)
+        matches!(self, Suite::Full | Suite::MeasureOnly { datagrams: true })
     }
 
     fn behaviours(self) -> Vec<(Behaviour, Vec<Tag>)> {
@@ -95,6 +101,7 @@ impl Suite {
                 .collect(),
             Suite::StreamOnly => behaviours::stream_suite(),
             Suite::Handshake => vec![(behaviours::ECHO, vec![])],
+            Suite::MeasureOnly { .. } => vec![],
         }
     }
 }
@@ -108,6 +115,39 @@ pub(crate) enum Group {
     /// Client routes straight through a SOCKS5 outbound to a leaf socks
     /// inbound, with or without credentials.
     Socks5 { outbound: Stage, auth: bool },
+    /// Client routes through a shadowsocks outbound with a passthrough plugin
+    /// under it, `chain[null, shadowsocks]`, against the shadowsocks outbound
+    /// alone. The plugin has no protocol, so the difference is what the
+    /// boundary costs.
+    Null { null: Stage },
+    /// AnyTLS to anytls-go's own server. There is no native AnyTLS in leaf, so
+    /// `Native` is sing-box as the client: the same Go implementation run on
+    /// its own rather than as a plugin.
+    Anytls { client: Stage },
+    /// ShadowTLS v3 over shadowsocks to sing-box's server, against sing-box as
+    /// the client, for the same reason. The shadowsocks under it is configured
+    /// alike on both sides.
+    Shadowtls { client: Stage },
+    /// Trojan over TLS to sing-box's server, with the Go plugins for both
+    /// layers, against sing-box as the client. `TlsChain` sets the same
+    /// plugins against leaf's native outbounds, to see that they behave alike;
+    /// what Go costs next to Rust is no measure of a Go plugin, and this is.
+    TrojanTls { client: GoChain },
+    /// Not a plugin: leaf's native shadowsocks client against sing-box's, to
+    /// the same sing-box server. What leaf itself costs next to sing-box --
+    /// its socks inbound, its dispatcher, a protocol it implements natively --
+    /// so that a gap in the two groups above can be split into what the
+    /// plugin adds and what leaf would cost without it. `leaf: false` is the
+    /// sing-box side.
+    Calibration { leaf: bool },
+}
+
+/// Who is the client of [`Group::TrojanTls`].
+#[derive(Clone, Copy)]
+pub(crate) enum GoChain {
+    /// leaf, with `tls-cabi-go` and `trojan-cabi-go`.
+    Plugins,
+    SingBox,
 }
 
 impl Group {
@@ -124,7 +164,35 @@ impl Group {
                 outbound: Stage::Native,
                 auth,
             },
+            Group::Null { .. } => Group::Null {
+                null: Stage::Native,
+            },
+            Group::Anytls { .. } => Group::Anytls {
+                client: Stage::Native,
+            },
+            Group::Shadowtls { .. } => Group::Shadowtls {
+                client: Stage::Native,
+            },
+            Group::TrojanTls { .. } => Group::TrojanTls {
+                client: GoChain::SingBox,
+            },
+            Group::Calibration { .. } => Group::Calibration { leaf: false },
         }
+    }
+
+    /// Whether the side this group measures a plugin against is another
+    /// project's optimised build rather than leaf built alongside the plugin.
+    ///
+    /// Its costs only mean something from a release build: from a debug one
+    /// they compare the optimiser, not the plugin boundary.
+    pub(crate) fn baseline_is_external(self) -> bool {
+        matches!(
+            self,
+            Group::Anytls { .. }
+                | Group::Shadowtls { .. }
+                | Group::TrojanTls { .. }
+                | Group::Calibration { .. }
+        )
     }
 
     pub(crate) fn fixtures(self) -> Vec<Fixture> {
@@ -136,6 +204,25 @@ impl Group {
                 .into_iter()
                 .flatten()
                 .collect(),
+            Group::Null { null } => null.fixture().into_iter().collect(),
+            // Both sides run in every case, so the case needs the servers and
+            // the client it is measured against whichever side this is.
+            Group::Anytls { client } => client
+                .fixture()
+                .into_iter()
+                .chain([Fixture::UpstreamAnytlsGo, Fixture::UpstreamSingBox])
+                .collect(),
+            Group::Shadowtls { client } => client
+                .fixture()
+                .into_iter()
+                .chain([Fixture::UpstreamSingBox])
+                .collect(),
+            Group::TrojanTls { .. } => vec![
+                Fixture::TlsCabiGo,
+                Fixture::TrojanCabiGo,
+                Fixture::UpstreamSingBox,
+            ],
+            Group::Calibration { .. } => vec![Fixture::UpstreamSingBox],
         }
     }
 
@@ -144,17 +231,25 @@ impl Group {
             Group::Shadowsocks { outbound } => Box::pin(deploy_shadowsocks(outbound)),
             Group::TlsChain { tls, trojan } => Box::pin(deploy_tls_chain(tls, trojan)),
             Group::Socks5 { outbound, auth } => Box::pin(deploy_socks5(outbound, auth)),
+            Group::Null { null } => Box::pin(deploy_null(null)),
+            Group::Anytls { client } => Box::pin(deploy_anytls(client)),
+            Group::Shadowtls { client } => Box::pin(deploy_shadowtls(client)),
+            Group::TrojanTls { client } => Box::pin(deploy_trojan_tls(client)),
+            Group::Calibration { leaf } => Box::pin(deploy_calibration(leaf)),
         }
     }
 }
 
 /// The tags that say which toolchains a set of fixtures needs, so a lane
-/// without one skips the cases rather than failing them.
+/// without one skips the cases rather than failing them. A case that needs
+/// another project's server or client is `interop` too: building those from
+/// source is that lane's business.
 pub(crate) fn toolchain_tags(fixtures: &[Fixture]) -> Vec<Tag> {
     [
         (Tag::Go, Fixture::needs_go as fn(Fixture) -> bool),
         (Tag::Cc, Fixture::needs_cc as fn(Fixture) -> bool),
         (Tag::Zig, Fixture::needs_zig as fn(Fixture) -> bool),
+        (Tag::Interop, Fixture::is_upstream as fn(Fixture) -> bool),
     ]
     .into_iter()
     .filter(|(_, needed)| fixtures.iter().copied().any(needed))
@@ -234,6 +329,53 @@ pub(crate) fn candidates() -> Vec<Candidate> {
             },
             suite: Suite::Handshake,
         },
+        // A plugin with no protocol in front of native shadowsocks: what the
+        // boundary costs on its own, and on Go what the bridge into the Go
+        // runtime adds. Stream only, like the engines they stand in for.
+        Candidate {
+            name: "null/rs",
+            group: Group::Null {
+                null: Stage::Plugin(Fixture::NullCabiRs),
+            },
+            suite: Suite::StreamOnly,
+        },
+        Candidate {
+            name: "null/go",
+            group: Group::Null {
+                null: Stage::Plugin(Fixture::NullCabiGo),
+            },
+            suite: Suite::StreamOnly,
+        },
+        // The two reference plugins with no native counterpart, against the
+        // client their own implementation ships in.
+        Candidate {
+            name: "anytls",
+            group: Group::Anytls {
+                client: Stage::Plugin(Fixture::AnytlsCabiGo),
+            },
+            suite: Suite::MeasureOnly { datagrams: false },
+        },
+        Candidate {
+            name: "shadowtls",
+            group: Group::Shadowtls {
+                client: Stage::Plugin(Fixture::ShadowtlsCabiGo),
+            },
+            suite: Suite::MeasureOnly { datagrams: false },
+        },
+        Candidate {
+            name: TROJAN_TLS,
+            group: Group::TrojanTls {
+                client: GoChain::Plugins,
+            },
+            suite: Suite::MeasureOnly { datagrams: true },
+        },
+        // leaf itself against sing-box, no plugin anywhere: the yardstick for
+        // the three above. Measured, never loaded.
+        Candidate {
+            name: CALIBRATION,
+            group: Group::Calibration { leaf: true },
+            suite: Suite::MeasureOnly { datagrams: false },
+        },
     ]
 }
 
@@ -275,13 +417,21 @@ pub fn scenarios() -> Vec<Scenario> {
             if slow {
                 scenario = scenario.env(ENV_LOG_LEVEL, "debug");
             }
+            // The suite turns the wait for the first payload off; this group
+            // keeps leaf's default, so that holding the request header back --
+            // and giving up on it for a server that speaks first -- is still
+            // exercised end to end, on the native trojan outbound and the Go
+            // plugin both.
+            if candidate.name == FIRST_PAYLOAD_WAIT_CANDIDATE {
+                scenario = scenario.env("TCP_FIRST_PAYLOAD_WAIT", "true");
+            }
             scenarios.push(scenario);
         }
 
         // What the boundary costs, measured against the same native topology.
         // Only the primary candidates carry these: a third opinion on the same
         // question is not worth the wall clock.
-        if !is_primary(candidate.name) {
+        if !is_primary(candidate.name) && ![CALIBRATION, TROJAN_TLS].contains(&candidate.name) {
             continue;
         }
         for entry in meters::all() {
@@ -292,38 +442,72 @@ pub fn scenarios() -> Vec<Scenario> {
             }
             let group = candidate.group;
             let meter = entry.meter;
-            let mut tags = vec![Tag::Plugin, Tag::Perf, Tag::Slow];
+            let kind = if candidate.name == CALIBRATION {
+                Tag::Native
+            } else {
+                Tag::Plugin
+            };
+            let mut tags = vec![kind, Tag::Perf, Tag::Slow];
             tags.extend(toolchains.iter().copied());
             tags.extend(entry.extra_tags.iter().copied());
-            scenarios.push(
-                Scenario::new(
-                    format!("perf/{}/{}", candidate.name, meter.name),
-                    "perf",
-                    move || boxed(measure(group, meter)),
-                )
-                .tags(tags)
-                .needs(fixtures.clone())
-                // Both topologies, measured three times each. `info` here is
-                // not the bulk cases' oversight above: this case exists to
-                // produce numbers, and logging is work the numbers would
-                // include.
-                .env(ENV_LOG_LEVEL, "info")
-                .timeout(Duration::from_secs(180)),
-            );
+            let mut scenario = Scenario::new(
+                format!("perf/{}/{}", candidate.name, meter.name),
+                "perf",
+                move || boxed(measure(group, meter)),
+            )
+            .tags(tags)
+            .needs(fixtures.clone())
+            // Both topologies, measured three times each. `info` here is
+            // not the bulk cases' oversight above: this case exists to
+            // produce numbers, and logging is work the numbers would
+            // include.
+            .env(ENV_LOG_LEVEL, "info")
+            .timeout(Duration::from_secs(180));
+            if group.baseline_is_external() && cfg!(debug_assertions) {
+                scenario = scenario.skip(
+                    "measured against another project's release build, so only a \
+                     release build of this suite says anything: cargo test --release",
+                );
+            }
+            scenarios.push(scenario);
         }
     }
     scenarios
 }
 
+/// The candidate whose differential cases run with leaf's default wait for
+/// the first payload, which the rest of the suite turns off.
+const FIRST_PAYLOAD_WAIT_CANDIDATE: &str = "tls-chain/all-go";
+
+/// The candidate that measures leaf against sing-box with no plugin involved.
+/// It carries the meters, not the loads: leaf's native path is under load in
+/// every other stress case already.
+pub(crate) const CALIBRATION: &str = "calibration/shadowsocks";
+
+/// The Go trojan and TLS plugins against sing-box's. Meters only, too: the same
+/// two plugins are under load in `tls-chain/all-go`.
+const TROJAN_TLS: &str = "trojan-tls";
+
 /// Which candidates carry the expensive lanes: the cost meters and the loads.
 ///
 /// A third opinion on the same question is not worth the wall clock, so this is
-/// one protocol plugin, one transport plugin, and one plugin in a language with
-/// no runtime of its own. The host under all of them is the same host.
+/// one protocol plugin, one transport plugin, one plugin in a language with no
+/// runtime of its own, and the chain that is Go end to end -- the shape of
+/// every Go plugin that ships, with a runtime of its own under the boundary.
+/// Then the two passthroughs, which split what a plugin costs into the
+/// boundary and the protocol, and the two reference plugins that have no
+/// native counterpart and are measured against sing-box instead.
 pub(crate) fn is_primary(candidate: &str) -> bool {
     matches!(
         candidate,
-        "shadowsocks" | "tls-chain/tls-cabi-rs" | "socks5/c"
+        "shadowsocks"
+            | "tls-chain/tls-cabi-rs"
+            | "tls-chain/all-go"
+            | "socks5/c"
+            | "null/rs"
+            | "null/go"
+            | "anytls"
+            | "shadowtls"
     )
 }
 
@@ -512,6 +696,306 @@ async fn deploy_tls_chain(tls_stage: Stage, trojan_stage: Stage) -> Result<Deplo
         vec![client, server],
         vec![tcp_origin, udp_origin, tcp_sink, tcp_source, tcp_discard],
     ))
+}
+
+/// Every origin a behaviour or a meter may reach, and the entry points into
+/// them through `socks`.
+async fn origins() -> Result<(Vec<Origin>, impl FnOnce(SocketAddr) -> Net)> {
+    let tcp = Origin::tcp_echo().await?;
+    let udp = Origin::udp_echo().await?;
+    let sink = Origin::tcp_sink(SINK_BYTES).await?;
+    let source = Origin::tcp_source().await?;
+    let discard = Origin::tcp_discard(meters::STREAM_BYTES).await?;
+    let net = {
+        let (tcp, udp, sink, source, discard) = (
+            tcp.addr(),
+            udp.addr(),
+            sink.addr(),
+            source.addr(),
+            discard.addr(),
+        );
+        move |socks| Net {
+            socks: Socks5::new(socks),
+            tcp_origin: tcp,
+            tcp_sink: sink,
+            tcp_source: source,
+            tcp_discard: discard,
+            udp_origin: udp,
+        }
+    };
+    Ok((vec![tcp, udp, sink, source, discard], net))
+}
+
+/// `socks -> [null ->] shadowsocks -> leaf shadowsocks server -> direct -> origin`
+///
+/// The passthrough is the first actor of the chain: it layers over the
+/// connection to the server, the way a TLS transport would, and shadowsocks
+/// runs over it unchanged.
+async fn deploy_null(null: Stage) -> Result<Deployment> {
+    let (origins, net) = origins().await?;
+    let server_port = net::reserve_dual_port()?;
+    let server = Node::new("server")
+        .dns_host(behaviours::TEST_DOMAIN, &["127.0.0.1"])
+        .inbound(cfg::shadowsocks_inbound(
+            "ss-in",
+            server_port,
+            SS_METHOD,
+            SS_PASSWORD,
+        ))
+        .outbound(cfg::direct("direct"))
+        .start()
+        .await?;
+
+    let server_addr = net::loopback(server_port);
+    let shadowsocks = cfg::shadowsocks("ss-out", server_addr, SS_METHOD, SS_PASSWORD);
+    let client = match null {
+        Stage::Native => Node::new("client").socks_inbound()?.outbound(shadowsocks),
+        Stage::Plugin(fixture) => Node::new("client")
+            .socks_inbound()?
+            .outbound(cfg::chain("null-chain", &["null-out", "ss-out"]))
+            .outbound(cfg::plugin("null-out", &fixture.path()?, None, ""))
+            .outbound(shadowsocks),
+    }
+    .start()
+    .await?;
+
+    let net = net(client.socks_addr()?);
+    Ok(Deployment::new(net, vec![client, server], origins))
+}
+
+/// The password both sides of the AnyTLS and ShadowTLS groups use.
+const UPSTREAM_PASSWORD: &str = "e2e-bench-password";
+
+/// `socks -> AnyTLS client -> anytls-go server -> origin`, where the client is
+/// leaf with the plugin or sing-box.
+///
+/// anytls-go makes up a certificate of its own at every start, so both clients
+/// skip verification.
+async fn deploy_anytls(client: Stage) -> Result<Deployment> {
+    let (origins, net) = origins().await?;
+    let server = AnytlsServer::AnytlsGo
+        .start(UPSTREAM_PASSWORD, None)
+        .await?;
+    match client {
+        Stage::Native => {
+            let socks = net::loopback(net::reserve_dual_port()?);
+            let sing_box = UpstreamServer::sing_box_client(
+                "anytls-sing-box-client",
+                socks,
+                vec![json!({
+                    "type": "anytls",
+                    "tag": "anytls-out",
+                    "server": server.addr().ip().to_string(),
+                    "server_port": server.addr().port(),
+                    "password": UPSTREAM_PASSWORD,
+                    "tls": { "enabled": true, "insecure": true },
+                })],
+            )
+            .await?;
+            // The client first: it stops before the server it talks to.
+            Deployment::new(net(socks), vec![], origins)
+                .keep(sing_box, true)?
+                .keep(server, false)
+        }
+        Stage::Plugin(fixture) => {
+            let node = Node::new("client")
+                .socks_inbound()?
+                .outbound(cfg::plugin(
+                    "anytls-out",
+                    &fixture.path()?,
+                    Some(server.addr()),
+                    &json!({ "password": UPSTREAM_PASSWORD, "insecure": true }).to_string(),
+                ))
+                .start()
+                .await?;
+            let net = net(node.socks_addr()?);
+            Deployment::new(net, vec![node], origins).keep(server, false)
+        }
+    }
+}
+
+/// `socks -> ShadowTLS v3 + shadowsocks client -> sing-box server -> origin`,
+/// with a TLS site on the side whose handshake the server borrows. The client
+/// is leaf with the plugin under a native shadowsocks outbound, or sing-box
+/// with both.
+async fn deploy_shadowtls(client: Stage) -> Result<Deployment> {
+    let (origins, net) = origins().await?;
+    let site = TlsSite::start(false).await?;
+    let server = ShadowTlsServer::SingBox
+        .start(&ShadowTlsSetup {
+            password: UPSTREAM_PASSWORD,
+            handshake: site.addr(),
+            strict: true,
+            ss_method: SS_METHOD,
+            ss_password: SS_PASSWORD,
+            // sing-box carries shadowsocks itself and ignores this.
+            ss_backend: net::loopback(net::reserve_dual_port()?),
+        })
+        .await?;
+    let certificate = tls::self_signed()?.certificate_pem.clone();
+
+    let deployment = match client {
+        Stage::Native => {
+            let socks = net::loopback(net::reserve_dual_port()?);
+            let sing_box = UpstreamServer::sing_box_client(
+                "shadowtls-sing-box-client",
+                socks,
+                vec![
+                    json!({
+                        "type": "shadowsocks",
+                        "tag": "ss-out",
+                        "server": server.addr().ip().to_string(),
+                        "server_port": server.addr().port(),
+                        "method": SS_METHOD,
+                        "password": SS_PASSWORD,
+                        "detour": "shadowtls-out",
+                    }),
+                    json!({
+                        "type": "shadowtls",
+                        "tag": "shadowtls-out",
+                        "server": server.addr().ip().to_string(),
+                        "server_port": server.addr().port(),
+                        "version": 3,
+                        "password": UPSTREAM_PASSWORD,
+                        "tls": {
+                            "enabled": true,
+                            "server_name": tls::SERVER_NAME,
+                            "certificate": certificate.lines().collect::<Vec<_>>(),
+                        },
+                    }),
+                ],
+            )
+            .await?;
+            Deployment::new(net(socks), vec![], origins)
+                .keep(sing_box, true)?
+                .keep(server, false)?
+        }
+        Stage::Plugin(fixture) => {
+            let node = Node::new("client")
+                .socks_inbound()?
+                .outbound(cfg::chain("shadowtls-chain", &["shadowtls-out", "ss-out"]))
+                .outbound(cfg::plugin(
+                    "shadowtls-out",
+                    &fixture.path()?,
+                    None,
+                    &json!({
+                        "password": UPSTREAM_PASSWORD,
+                        "server_name": tls::SERVER_NAME,
+                        "certificate": certificate,
+                    })
+                    .to_string(),
+                ))
+                .outbound(cfg::shadowsocks(
+                    "ss-out",
+                    server.addr(),
+                    SS_METHOD,
+                    SS_PASSWORD,
+                ))
+                .start()
+                .await?;
+            let net = net(node.socks_addr()?);
+            Deployment::new(net, vec![node], origins).keep(server, false)?
+        }
+    };
+    Ok(deployment.hold(site))
+}
+
+/// `socks -> trojan over TLS -> sing-box server -> origin`, where the client is
+/// leaf with a Go plugin for each layer, or sing-box.
+async fn deploy_trojan_tls(client: GoChain) -> Result<Deployment> {
+    let (origins, net) = origins().await?;
+    let server = UpstreamServer::sing_box_trojan_server(
+        "trojan-sing-box-server",
+        net::loopback(net::reserve_dual_port()?),
+        TROJAN_PASSWORD,
+    )
+    .await?;
+    match client {
+        GoChain::SingBox => {
+            let socks = net::loopback(net::reserve_dual_port()?);
+            let sing_box = UpstreamServer::sing_box_client(
+                "trojan-sing-box-client",
+                socks,
+                vec![json!({
+                    "type": "trojan",
+                    "tag": "trojan-out",
+                    "server": server.addr().ip().to_string(),
+                    "server_port": server.addr().port(),
+                    "password": TROJAN_PASSWORD,
+                    "tls": {
+                        "enabled": true,
+                        "server_name": tls::SERVER_NAME,
+                        "insecure": true,
+                    },
+                })],
+            )
+            .await?;
+            Deployment::new(net(socks), vec![], origins)
+                .keep(sing_box, true)?
+                .keep(server, false)
+        }
+        GoChain::Plugins => {
+            let node = Node::new("client")
+                .socks_inbound()?
+                .outbound(cfg::chain("trojan-chain", &["tls-out", "trojan-out"]))
+                .outbound(tls_actor(Stage::Plugin(Fixture::TlsCabiGo))?)
+                .outbound(trojan_actor(
+                    Stage::Plugin(Fixture::TrojanCabiGo),
+                    server.addr(),
+                )?)
+                .start()
+                .await?;
+            let net = net(node.socks_addr()?);
+            Deployment::new(net, vec![node], origins).keep(server, false)
+        }
+    }
+}
+
+/// `socks -> shadowsocks client -> sing-box shadowsocks server -> origin`,
+/// where the client is leaf's own outbound or sing-box. The server is outside
+/// both, so neither side's processor time includes it.
+async fn deploy_calibration(leaf: bool) -> Result<Deployment> {
+    let (origins, net) = origins().await?;
+    let ss_port = net::reserve_dual_port()?;
+    let server = UpstreamServer::sing_box_shadowsocks_server(
+        "calibration-sing-box-server",
+        net::loopback(ss_port),
+        SS_METHOD,
+        SS_PASSWORD,
+    )
+    .await?;
+    if leaf {
+        let node = Node::new("client")
+            .socks_inbound()?
+            .outbound(cfg::shadowsocks(
+                "ss-out",
+                server.addr(),
+                SS_METHOD,
+                SS_PASSWORD,
+            ))
+            .start()
+            .await?;
+        let net = net(node.socks_addr()?);
+        Deployment::new(net, vec![node], origins).keep(server, false)
+    } else {
+        let socks = net::loopback(net::reserve_dual_port()?);
+        let sing_box = UpstreamServer::sing_box_client(
+            "calibration-sing-box-client",
+            socks,
+            vec![json!({
+                "type": "shadowsocks",
+                "tag": "ss-out",
+                "server": server.addr().ip().to_string(),
+                "server_port": server.addr().port(),
+                "method": SS_METHOD,
+                "password": SS_PASSWORD,
+            })],
+        )
+        .await?;
+        Deployment::new(net(socks), vec![], origins)
+            .keep(sing_box, true)?
+            .keep(server, false)
+    }
 }
 
 /// The TLS stage layers over the next actor, so it names no endpoint whichever

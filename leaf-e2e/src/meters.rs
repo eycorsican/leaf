@@ -181,7 +181,16 @@ pub fn all() -> Vec<Entry> {
 
 /// How much a single-stream meter moves. Public because the discard origin has
 /// to know when to acknowledge it.
-pub const STREAM_BYTES: usize = 4 * 1024 * 1024;
+///
+/// A debug build moves a few hundred MiB a second, and 4 MiB is tens of
+/// milliseconds of it. A release build moves gigabytes, where 4 MiB is two or
+/// three milliseconds and the start of the transfer is most of what gets
+/// measured; it moves eight times as much.
+pub const STREAM_BYTES: usize = if cfg!(debug_assertions) {
+    4 * 1024 * 1024
+} else {
+    32 * 1024 * 1024
+};
 
 async fn throughput(net: Net) -> Result<Measurement> {
     let stream = net
@@ -265,9 +274,23 @@ async fn downlink(net: Net) -> Result<Measurement> {
         .await
         .context("opening the connection to measure")?;
 
+    // The clock starts at the first byte, not at the connect. A client that
+    // waits a moment for the application's first bytes before sending its
+    // request -- leaf's shadowsocks and trojan outbounds wait 10 ms, so the
+    // request and the data share a packet -- would otherwise spend that wait
+    // inside a transfer of a few milliseconds and read as a fraction of its
+    // throughput. What that wait costs a server that speaks first is a
+    // latency, and the latency meters are where it belongs.
+    let mut buf = vec![0u8; 64 * 1024];
+    let first = stream
+        .read(&mut buf)
+        .await
+        .context("reading the first downlink bytes")?;
+    if first == 0 {
+        bail!("the source origin closed before sending anything");
+    }
     let started = Instant::now();
     let mut received = 0usize;
-    let mut buf = vec![0u8; 64 * 1024];
     while received < STREAM_BYTES {
         let n = stream
             .read(&mut buf)
@@ -464,10 +487,13 @@ async fn datagram_throughput(net: Net) -> Result<Measurement> {
     })
 }
 
-/// Bytes moved per second of processor time this process spent.
+/// Bytes moved per second of processor time the measured path spent.
 ///
 /// Both leaf nodes and the plugin run in this process, so `RUSAGE_SELF` covers
 /// the whole path. The harness is in there too, and identically on both sides.
+/// Where a topology puts part of the path in a process of its own -- sing-box
+/// as the client leaf is measured against -- it registers that process with
+/// [`on_path`], and its time is added.
 #[cfg(unix)]
 async fn cpu_cost(net: Net) -> Result<Measurement> {
     let stream = net
@@ -476,14 +502,111 @@ async fn cpu_cost(net: Net) -> Result<Measurement> {
         .await
         .context("opening the connection to measure")?;
     let payload = flow::shared_payload(STREAM_BYTES);
-    let before = cpu_seconds();
+    let before = path_cpu_seconds()?;
     flow::bulk_transfer(stream, &payload).await?;
-    let spent = (cpu_seconds() - before).max(f64::MIN_POSITIVE);
+    let spent = (path_cpu_seconds()? - before).max(f64::MIN_POSITIVE);
     Ok(Measurement {
         name: "cpu-cost",
         value: (STREAM_BYTES as f64) / spent / (1024.0 * 1024.0),
         unit: "MiB/cpu-s",
     })
+}
+
+/// Processes other than this one that carry part of the measured path.
+///
+/// A case runs in a process of its own, so a registry for the process is a
+/// registry for the case.
+static ON_PATH: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+/// Counts a process's processor time as part of the measured path for as long
+/// as the returned guard lives.
+pub fn on_path(pid: u32) -> OnPath {
+    ON_PATH.lock().unwrap().push(pid);
+    OnPath(pid)
+}
+
+/// See [`on_path`].
+pub struct OnPath(u32);
+
+impl Drop for OnPath {
+    fn drop(&mut self) {
+        ON_PATH.lock().unwrap().retain(|pid| *pid != self.0);
+    }
+}
+
+/// This process's processor time, and that of every process on the path.
+///
+/// One that cannot be read is an error rather than a zero: a zero would make
+/// that side look cheaper than it is.
+#[cfg(unix)]
+fn path_cpu_seconds() -> Result<f64> {
+    let pids = ON_PATH.lock().unwrap().clone();
+    let mut total = cpu_seconds();
+    for pid in pids {
+        total += process_cpu_seconds(pid)
+            .with_context(|| format!("reading the processor time of process {}", pid))?;
+    }
+    Ok(total)
+}
+
+/// User plus system time another process has used.
+#[cfg(target_os = "macos")]
+fn process_cpu_seconds(pid: u32) -> Result<f64> {
+    // Safety: both calls fill structures this function owns.
+    unsafe {
+        let mut info = std::mem::zeroed::<libc::rusage_info_v2>();
+        let status = libc::proc_pid_rusage(
+            pid as libc::c_int,
+            libc::RUSAGE_INFO_V2,
+            &mut info as *mut libc::rusage_info_v2 as *mut libc::rusage_info_t,
+        );
+        if status != 0 {
+            bail!("proc_pid_rusage: {}", std::io::Error::last_os_error());
+        }
+        // In Mach time units, which are nanoseconds only on Intel.
+        let mut timebase = MachTimebase { numer: 0, denom: 0 };
+        if mach_timebase_info(&mut timebase) != 0 || timebase.denom == 0 {
+            bail!("mach_timebase_info failed");
+        }
+        let ticks = (info.ri_user_time + info.ri_system_time) as f64;
+        Ok(ticks * f64::from(timebase.numer) / f64::from(timebase.denom) / 1e9)
+    }
+}
+
+/// `mach_timebase_info`, declared here: libc's copy is deprecated in favour of
+/// a crate this one call does not justify.
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct MachTimebase {
+    numer: u32,
+    denom: u32,
+}
+
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn mach_timebase_info(info: *mut MachTimebase) -> libc::c_int;
+}
+
+/// User plus system time another process has used, from `/proc`.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn process_cpu_seconds(pid: u32) -> Result<f64> {
+    let stat = std::fs::read_to_string(format!("/proc/{}/stat", pid))?;
+    // The command name is in parentheses and may hold anything, spaces
+    // included; the fields after it start with the state, field 3, so utime
+    // and stime -- fields 14 and 15 -- are the 12th and 13th of these.
+    let fields: Vec<&str> = stat
+        .rsplit_once(')')
+        .map(|(_, rest)| rest.split_whitespace().collect())
+        .unwrap_or_default();
+    let ticks = |index: usize| -> Result<f64> {
+        Ok(fields
+            .get(index)
+            .context("a short /proc/<pid>/stat")?
+            .parse::<f64>()?)
+    };
+    // Safety: sysconf reads a constant.
+    let per_second = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
+    Ok((ticks(11)? + ticks(12)?) / per_second)
 }
 
 /// User plus system time this process has used.

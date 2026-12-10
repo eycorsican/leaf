@@ -133,6 +133,13 @@ pub struct Scenario {
     /// and it fails the day it starts passing, which is when the marker should
     /// come off.
     pub known_defect: Option<String>,
+    /// Why this case does not run in this build, when it does not.
+    ///
+    /// Not a missing fixture, which `--strict` turns into a failure: a case
+    /// skipped this way would mean nothing here even if it ran -- a cost
+    /// measured against a server's optimised build from a debug one -- so it
+    /// is reported as ignored, with the reason, in every lane.
+    pub skip: Option<String>,
     pub run: CaseFn,
 }
 
@@ -149,6 +156,7 @@ impl Scenario {
             env: Vec::new(),
             timeout: Duration::from_secs(30),
             known_defect: None,
+            skip: None,
             run: Arc::new(run),
         }
     }
@@ -177,6 +185,13 @@ impl Scenario {
     /// something is.
     pub fn known_defect(mut self, description: impl Into<String>) -> Self {
         self.known_defect = Some(description.into());
+        self
+    }
+
+    /// Skips this case in this build, for the reason given. State why the
+    /// case would mean nothing here, and in which build it does run.
+    pub fn skip(mut self, reason: impl Into<String>) -> Self {
+        self.skip = Some(reason.into());
         self
     }
 

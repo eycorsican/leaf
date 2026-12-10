@@ -1,0 +1,12 @@
+[package]
+name = "null-cabi-rs"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "A stream engine that passes bytes through unchanged, to measure what the plugin boundary itself costs"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+leaf-plugin-abi = { path = "../../leaf-plugin-abi" }

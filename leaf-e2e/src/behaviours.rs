@@ -79,6 +79,11 @@ pub const DOMAIN_DESTINATION: Behaviour = Behaviour {
     run: |net| Box::pin(domain_destination(net)) as ObservationFuture,
 };
 
+pub const SERVER_SPEAKS_FIRST: Behaviour = Behaviour {
+    name: "server-speaks-first",
+    run: |net| Box::pin(server_speaks_first(net)) as ObservationFuture,
+};
+
 pub const CONNECTION_CHURN: Behaviour = Behaviour {
     name: "connection-churn",
     run: |net| Box::pin(connection_churn(net)) as ObservationFuture,
@@ -98,6 +103,7 @@ pub fn stream_suite() -> Vec<(Behaviour, Vec<Tag>)> {
         (HALF_CLOSE, vec![]),
         (HALF_CLOSE_TAIL, vec![]),
         (PEER_CLOSES_FIRST, vec![]),
+        (SERVER_SPEAKS_FIRST, vec![]),
         (DOMAIN_DESTINATION, vec![]),
         (CONNECTION_CHURN, vec![]),
         (BULK, vec![Tag::Slow]),
@@ -287,6 +293,31 @@ async fn peer_closes_first(net: Net) -> Result<Observation> {
         .ok();
     observed.record("tail-bytes", tail.len());
     observed.record("ended", "terminated");
+    Ok(observed)
+}
+
+/// A server that speaks first, to a client that writes nothing.
+///
+/// SMTP, SSH and a download that starts on connect all look like this, and an
+/// outbound that holds its request back for the application's first bytes --
+/// to send the two together -- has to give up waiting at some point, or the
+/// server never learns where to connect and both ends wait for ever. The Go
+/// trojan plugin once did exactly that.
+async fn server_speaks_first(net: Net) -> Result<Observation> {
+    const EXPECT: usize = 64 * 1024;
+    let mut observed = Observation::default();
+    let mut stream = net.socks.connect(net.tcp_source).await?;
+    let mut received = vec![0u8; EXPECT];
+    tokio::time::timeout(STEP, stream.read_exact(&mut received))
+        .await
+        .map_err(|_| anyhow::anyhow!("the server spoke first and nothing reached the client"))??;
+    let block = crate::servers::source_block();
+    anyhow::ensure!(
+        received[..] == block[..EXPECT],
+        "the first {} bytes from the server arrived altered",
+        EXPECT
+    );
+    observed.record("received", EXPECT);
     Ok(observed)
 }
 

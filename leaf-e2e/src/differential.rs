@@ -18,8 +18,10 @@ use std::sync::Arc;
 use anyhow::{bail, Context, Result};
 
 use crate::client::Socks5;
+use crate::meters::{self, OnPath};
 use crate::node::LeafNode;
 use crate::servers::Origin;
+use crate::upstream::UpstreamServer;
 
 /// What a behaviour observed, in the order it observed it.
 ///
@@ -88,6 +90,13 @@ pub struct Deployment {
     nodes: Vec<LeafNode>,
     // Dropped with the deployment, which stops the listeners.
     _origins: Vec<Origin>,
+    /// Programs from other projects, stopped when the deployment is dropped,
+    /// after the nodes that talk to them.
+    processes: Vec<UpstreamServer>,
+    _on_path: Vec<OnPath>,
+    /// Anything else the topology needs alive, such as a site whose handshake
+    /// a server borrows.
+    _held: Vec<Box<dyn std::any::Any + Send>>,
 }
 
 impl Deployment {
@@ -101,7 +110,31 @@ impl Deployment {
             net,
             nodes,
             _origins: origins,
+            processes: Vec::new(),
+            _on_path: Vec::new(),
+            _held: Vec::new(),
         }
+    }
+
+    /// Keeps `thing` alive for as long as the deployment.
+    pub fn hold(mut self, thing: impl Send + 'static) -> Self {
+        self._held.push(Box::new(thing));
+        self
+    }
+
+    /// Keeps a program from another project running for as long as the
+    /// deployment. `on_path` says it carries part of what is measured -- a
+    /// client, not the server both sides share -- so that a meter counting
+    /// processor time counts its time too.
+    pub fn keep(mut self, process: UpstreamServer, on_path: bool) -> Result<Self> {
+        if on_path {
+            let pid = process
+                .pid()
+                .context("the process id of a program on the measured path")?;
+            self._on_path.push(meters::on_path(pid));
+        }
+        self.processes.push(process);
+        Ok(self)
     }
 
     pub fn net(&self) -> Net {
@@ -115,6 +148,9 @@ impl Deployment {
         for node in self.nodes {
             node.shutdown().await?;
         }
+        // Dropping stops them; leaving it to the end of this function would do
+        // the same, but say less.
+        drop(self.processes);
         Ok(())
     }
 }

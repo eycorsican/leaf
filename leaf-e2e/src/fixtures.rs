@@ -45,6 +45,12 @@ pub enum Fixture {
     /// The Go ShadowTLS v3 plugin, a thin adapter over sing-shadowtls
     /// (`connect_type = Next`).
     ShadowtlsCabiGo,
+    /// A Rust stream engine that passes bytes through unchanged
+    /// (`connect_type = Next`), to measure what the boundary costs.
+    NullCabiRs,
+    /// The same on the Go SDK's ConnEngine, to measure what the boundary and
+    /// the bridge into Go cost together.
+    NullCabiGo,
     /// The AnyTLS reference server, from the protocol's own repository.
     UpstreamAnytlsGo,
     /// sing-box at its current stable release: AnyTLS and ShadowTLS servers.
@@ -140,6 +146,8 @@ impl Fixture {
         Fixture::Socks5CabiZig,
         Fixture::AnytlsCabiGo,
         Fixture::ShadowtlsCabiGo,
+        Fixture::NullCabiRs,
+        Fixture::NullCabiGo,
         Fixture::UpstreamAnytlsGo,
         Fixture::UpstreamSingBox,
         Fixture::UpstreamSingBoxNext,
@@ -162,6 +170,8 @@ impl Fixture {
             Fixture::Socks5CabiZig => "socks5-cabi-zig",
             Fixture::AnytlsCabiGo => "anytls-cabi-go",
             Fixture::ShadowtlsCabiGo => "shadowtls-cabi-go",
+            Fixture::NullCabiRs => "null-cabi-rs",
+            Fixture::NullCabiGo => "null-cabi-go",
             Fixture::UpstreamAnytlsGo => "upstream-anytls-go",
             Fixture::UpstreamSingBox => "upstream-sing-box",
             Fixture::UpstreamSingBoxNext => "upstream-sing-box-next",
@@ -251,6 +261,16 @@ impl Fixture {
             Fixture::ShadowtlsCabiGo => Kind::GoCShared {
                 dir: "leaf-plugins/shadowtls-cabi-go",
                 stem: "shadowtls_cabi_go",
+                tags: "",
+            },
+            Fixture::NullCabiRs => Kind::CargoCdylib {
+                package: "null-cabi-rs",
+                stem: "null_cabi_rs",
+                profile: None,
+            },
+            Fixture::NullCabiGo => Kind::GoCShared {
+                dir: "leaf-plugins/null-cabi-go",
+                stem: "null_cabi_go",
                 tags: "",
             },
             Fixture::UpstreamAnytlsGo => Kind::Upstream {
@@ -490,11 +510,14 @@ impl Fixture {
                 // `zig build` installs a DLL under bin/ and anything else
                 // under lib/.
                 let built = prefix
-                    .join(if cfg!(target_os = "windows") { "bin" } else { "lib" })
+                    .join(if cfg!(target_os = "windows") {
+                        "bin"
+                    } else {
+                        "lib"
+                    })
                     .join(dylib_file_name(stem));
-                std::fs::copy(&built, &out).with_context(|| {
-                    format!("copy {} to {}", built.display(), out.display())
-                })?;
+                std::fs::copy(&built, &out)
+                    .with_context(|| format!("copy {} to {}", built.display(), out.display()))?;
             }
         }
         if !out.exists() {

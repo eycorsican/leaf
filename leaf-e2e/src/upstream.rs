@@ -28,6 +28,8 @@ const START_TIMEOUT: Duration = Duration::from_secs(20);
 /// The account every upstream server is configured with.
 pub const USER: &str = "e2e";
 
+/// A program from another project, run as a child process: a server, or a
+/// client the suite measures leaf against.
 pub struct UpstreamServer {
     name: String,
     child: Child,
@@ -35,6 +37,9 @@ pub struct UpstreamServer {
     lifeline: Option<ChildStdin>,
     addr: SocketAddr,
     log: PathBuf,
+    /// Where the lifeline wrote the program's own process id: the child above
+    /// is the shell that watches it.
+    pidfile: PathBuf,
 }
 
 /// Runs the server under a shell that kills it when its stdin ends.
@@ -50,15 +55,25 @@ pub struct UpstreamServer {
 /// The watcher reads a copy of stdin on fd 3, because a background job in a
 /// non-interactive shell has its own stdin pointed at /dev/null. The shell
 /// waits on the server, so it exits when the server does, with its status.
-const LIFELINE: &str = r#"exec 3<&0
+///
+/// The first argument is a file the server's process id is written to: the
+/// shell's own is not the one whose processor time a meter wants.
+const LIFELINE: &str = r#"pidfile=$1
+shift
+exec 3<&0
 "$@" </dev/null &
 pid=$!
+echo "$pid" >"$pidfile"
 { read _ <&3; kill "$pid" 2>/dev/null; } &
 wait "$pid""#;
 
-fn lifeline(program: &std::path::Path) -> Command {
+fn lifeline(pidfile: &Path, program: &Path) -> Command {
     let mut cmd = Command::new("sh");
-    cmd.arg("-c").arg(LIFELINE).arg("sh").arg(program);
+    cmd.arg("-c")
+        .arg(LIFELINE)
+        .arg("sh")
+        .arg(pidfile)
+        .arg(program);
     cmd
 }
 
@@ -66,6 +81,86 @@ impl UpstreamServer {
     /// Where clients connect.
     pub fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// The program's own process id. Known once [`Self::spawn`] has returned:
+    /// the lifeline writes it before the program can listen.
+    pub fn pid(&self) -> Option<u32> {
+        std::fs::read_to_string(&self.pidfile)
+            .ok()
+            .and_then(|text| text.trim().parse().ok())
+    }
+
+    /// sing-box as a plain shadowsocks server on `listen`, logging warnings
+    /// only: it is the far end of a measurement.
+    pub async fn sing_box_shadowsocks_server(
+        name: &str,
+        listen: SocketAddr,
+        method: &str,
+        password: &str,
+    ) -> Result<Self> {
+        let dir = workdir(name)?;
+        let inbound = json!({
+            "type": "shadowsocks",
+            "tag": "ss-in",
+            "listen": listen.ip().to_string(),
+            "listen_port": listen.port(),
+            "method": method,
+            "password": password,
+        });
+        let args = sing_box_args(
+            &dir,
+            "warn",
+            vec![inbound],
+            vec![json!({ "type": "direct", "tag": "direct" })],
+        )?;
+        Self::spawn(Fixture::UpstreamSingBox, name, &args, listen).await
+    }
+
+    /// sing-box as a trojan server over TLS, likewise.
+    pub async fn sing_box_trojan_server(
+        name: &str,
+        listen: SocketAddr,
+        password: &str,
+    ) -> Result<Self> {
+        let dir = workdir(name)?;
+        let (cert, key) = certificate_files(&dir)?;
+        let inbound = json!({
+            "type": "trojan",
+            "tag": "trojan-in",
+            "listen": listen.ip().to_string(),
+            "listen_port": listen.port(),
+            "users": [{ "name": USER, "password": password }],
+            "tls": { "enabled": true, "certificate_path": cert, "key_path": key },
+        });
+        let args = sing_box_args(
+            &dir,
+            "warn",
+            vec![inbound],
+            vec![json!({ "type": "direct", "tag": "direct" })],
+        )?;
+        Self::spawn(Fixture::UpstreamSingBox, name, &args, listen).await
+    }
+
+    /// sing-box as a client: a SOCKS5 inbound on `socks`, routing everything
+    /// to the first of `outbounds`.
+    ///
+    /// It logs warnings only. This one is measured, and the server's debug
+    /// log would be work the numbers include.
+    pub async fn sing_box_client(
+        name: &str,
+        socks: SocketAddr,
+        outbounds: Vec<Value>,
+    ) -> Result<Self> {
+        let dir = workdir(name)?;
+        let inbound = json!({
+            "type": "socks",
+            "tag": "socks-in",
+            "listen": socks.ip().to_string(),
+            "listen_port": socks.port(),
+        });
+        let args = sing_box_args(&dir, "warn", vec![inbound], outbounds)?;
+        Self::spawn(Fixture::UpstreamSingBox, name, &args, socks).await
     }
 
     /// Starts `fixture` with `args` and waits for it to listen on `addr`.
@@ -77,9 +172,10 @@ impl UpstreamServer {
     ) -> Result<Self> {
         let dir = workdir(name)?;
         let log = dir.join(format!("{}.log", name));
+        let pidfile = dir.join(format!("{}.pid", name));
         let output =
             std::fs::File::create(&log).with_context(|| format!("creating {}", log.display()))?;
-        let mut child = lifeline(&fixture.path()?)
+        let mut child = lifeline(&pidfile, &fixture.path()?)
             .args(args)
             .current_dir(&dir)
             .stdin(Stdio::piped())
@@ -94,6 +190,7 @@ impl UpstreamServer {
             lifeline,
             addr,
             log,
+            pidfile,
         };
         if let Err(err) = net::wait_tcp_ready(addr, START_TIMEOUT).await {
             let exited = server.child.try_wait().ok().flatten();
@@ -247,7 +344,7 @@ impl AnytlsServer {
                 if let Some(scheme) = padding_scheme {
                     inbound["padding_scheme"] = json!(scheme.lines().collect::<Vec<_>>());
                 }
-                sing_box_args(&dir, vec![inbound])?
+                sing_box_server_args(&dir, vec![inbound])?
             }
             AnytlsServer::Mihomo => {
                 let (cert, key) = certificate_files(&dir)?;
@@ -354,7 +451,7 @@ impl ShadowTlsServer {
             }
             ShadowTlsServer::SingBox => {
                 let ss_port = net::reserve_dual_port()?;
-                sing_box_args(
+                sing_box_server_args(
                     &dir,
                     vec![
                         json!({
@@ -409,13 +506,29 @@ impl ShadowTlsServer {
 // Configs
 // ---------------------------------------------------------------------------
 
-/// A sing-box config with these inbounds and a direct outbound, and the
-/// arguments that run it.
-fn sing_box_args(dir: &Path, inbounds: Vec<Value>) -> Result<Vec<String>> {
+/// A sing-box server config with these inbounds and a direct outbound, and
+/// the arguments that run it.
+fn sing_box_server_args(dir: &Path, inbounds: Vec<Value>) -> Result<Vec<String>> {
+    sing_box_args(
+        dir,
+        "debug",
+        inbounds,
+        vec![json!({ "type": "direct", "tag": "direct" })],
+    )
+}
+
+/// A sing-box config, and the arguments that run it. Traffic goes to the
+/// first outbound.
+fn sing_box_args(
+    dir: &Path,
+    level: &str,
+    inbounds: Vec<Value>,
+    outbounds: Vec<Value>,
+) -> Result<Vec<String>> {
     let config = json!({
-        "log": { "level": "debug", "timestamp": true },
+        "log": { "level": level, "timestamp": true },
         "inbounds": inbounds,
-        "outbounds": [{ "type": "direct", "tag": "direct" }],
+        "outbounds": outbounds,
     });
     let path = write(
         dir,
