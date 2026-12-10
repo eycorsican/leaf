@@ -14,10 +14,12 @@
 // args is either a bare password or JSON, {"password": "..."}. Both the stream
 // and the datagram engine of one outbound read the same args.
 //
-// Everything the engines do is pure computation over buffers the host supplies,
-// so unlike the TLS plugin they need no goroutines of their own and never
-// report leafabi.StateBlocked. That is also why they implement
-// leafabi.StreamEngine directly instead of going through leafabi.ConnEngine.
+// Everything the engines do is computation over buffers the host supplies --
+// apart from one timer, which releases the stream header when the application
+// has not written in time -- so unlike the TLS plugin they need no goroutines
+// of their own and never report leafabi.StateBlocked. That is also why they
+// implement leafabi.StreamEngine directly instead of going through
+// leafabi.ConnEngine.
 package plugin
 
 import (
@@ -28,7 +30,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
+	"sync"
+	"time"
 
 	leafabi "leaf-plugins/leaf-abi-go"
 )
@@ -105,13 +110,51 @@ func buildHeader(args leafabi.CreateArgs, command byte) ([]byte, error) {
 
 // --- stream engine ---------------------------------------------------------
 
+// headerWait is how long the stream engine holds the header back for the
+// application's first bytes, so the two go out in one piece: one record on the
+// wire rather than a header-sized one that marks the connection. The native
+// Trojan outbound waits as long.
+const headerWait = 10 * time.Millisecond
+
+// waitForFirstPayload is leaf's TCP_FIRST_PAYLOAD_WAIT, read from the
+// environment of the process the plugin is loaded into: the same switch the
+// host's own shadowsocks and trojan outbounds follow. Off sends the header as
+// soon as the engine exists.
+var waitForFirstPayload = envBool("TCP_FIRST_PAYLOAD_WAIT", true)
+
+// envBool parses a boolean the way leaf's options do.
+func envBool(key string, fallback bool) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(key))) {
+	case "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return fallback
+	}
+}
+
 // streamEngine is a pass-through with a header in front of it: once the header
 // is out, Trojan adds nothing to the stream in either direction.
+//
+// The header waits up to headerWait for the application's first bytes and then
+// goes out on its own. Most clients speak first, and their request rides with
+// the header. A protocol in which the server speaks first -- SMTP, SSH, a
+// download that starts on connect -- has the client send nothing until it has
+// read, and the server cannot connect anywhere until it has the header; without
+// the deadline both ends would wait for ever. The timer is the one thing here
+// that runs on a goroutine of its own, so the engine's state is under a lock,
+// and it calls Host.Wake so that the host pulls a header nobody pushed for.
 type streamEngine struct {
 	host leafabi.Host
+	// wake tells the host there is output it did not ask for. Host.Wake in a
+	// plugin; a test's own function in tests.
+	wake func()
 
+	mu         sync.Mutex
 	header     []byte
 	headerSent bool
+	deadline   *time.Timer
 
 	netOut bytes.Buffer
 	appOut bytes.Buffer
@@ -122,17 +165,65 @@ type streamEngine struct {
 }
 
 func newStreamEngine(args leafabi.CreateArgs) (leafabi.StreamEngine, error) {
+	// Without the wait there is no timer, and so nothing to wake the host for.
+	return newStreamEngineWaking(args, waitForFirstPayload && args.Host.CanWake(), args.Host.Wake)
+}
+
+// newStreamEngineWaking is newStreamEngine with the host's wake spelled out.
+// A host that cannot be woken would never come back for a header the timer
+// released, so against one -- or with the wait switched off -- the header is
+// queued at once instead.
+func newStreamEngineWaking(args leafabi.CreateArgs, canWake bool, wake func()) (*streamEngine, error) {
 	header, err := buildHeader(args, commandTCP)
 	if err != nil {
 		return nil, err
 	}
 	args.Host.Logf(leafabi.LevelDebug, "created Trojan stream engine for %s", args.Destination)
-	return &streamEngine{host: args.Host, header: header}, nil
+	e := &streamEngine{host: args.Host, wake: wake, header: header}
+	if canWake {
+		// Under the lock: the timer's goroutine reads deadline too.
+		e.mu.Lock()
+		e.deadline = time.AfterFunc(headerWait, e.headerDeadline)
+		e.mu.Unlock()
+	} else {
+		e.emitHeaderLocked()
+	}
+	return e, nil
+}
+
+// headerDeadline runs on the timer's goroutine when the application has
+// written nothing in time.
+func (e *streamEngine) headerDeadline() {
+	e.mu.Lock()
+	emitted := e.emitHeaderLocked()
+	e.mu.Unlock()
+	if emitted {
+		e.host.Log(leafabi.LevelDebug, "sent the Trojan request header alone: the application wrote nothing in time")
+		e.wake()
+	}
+}
+
+// emitHeaderLocked queues the header if it has not been, and reports whether
+// it did. The caller holds mu, or owns the engine outright.
+func (e *streamEngine) emitHeaderLocked() bool {
+	if e.headerSent {
+		return false
+	}
+	e.netOut.Write(e.header)
+	e.headerSent = true
+	e.header = nil
+	if e.deadline != nil {
+		e.deadline.Stop()
+	}
+	return true
 }
 
 func (e *streamEngine) PollState() leafabi.StateFlags {
-	// Nothing here ever waits on work of its own, so ESTABLISHED from the
-	// start and never BLOCKED.
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	// Nothing here ever waits on work the host could see, so ESTABLISHED from
+	// the start and never BLOCKED: a header held back is waiting on the
+	// application, which the host is reading anyway.
 	flags := leafabi.StateEstablished
 	if e.netOut.Len() > 0 {
 		flags |= leafabi.StateHasNetOutput
@@ -153,16 +244,16 @@ func (e *streamEngine) PollState() leafabi.StateFlags {
 }
 
 func (e *streamEngine) Push(side leafabi.Side, input []byte) (int, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	switch side {
 	case leafabi.SideApp:
 		if e.closedAppIn {
 			return 0, leafabi.Errorf(leafabi.StatusPluginFailure,
 				"push(app) after the application side was closed")
 		}
-		if !e.headerSent {
-			e.netOut.Write(e.header)
-			e.headerSent = true
-			e.host.Log(leafabi.LevelDebug, "emitted Trojan request header")
+		if len(input) > 0 && e.emitHeaderLocked() {
+			e.host.Log(leafabi.LevelDebug, "sent the Trojan request header with the first bytes")
 		}
 		e.netOut.Write(input)
 		return len(input), nil
@@ -180,6 +271,8 @@ func (e *streamEngine) Push(side leafabi.Side, input []byte) (int, error) {
 }
 
 func (e *streamEngine) Pull(side leafabi.Side, output []byte) (int, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	switch side {
 	case leafabi.SideApp:
 		n, _ := e.appOut.Read(output)
@@ -194,7 +287,13 @@ func (e *streamEngine) Pull(side leafabi.Side, output []byte) (int, error) {
 }
 
 func (e *streamEngine) Close(flags leafabi.CloseFlags) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	if flags.Has(leafabi.CloseApp) {
+		// An application that ends without writing still opened a connection
+		// to somewhere; the server learns where only from the header, and
+		// there is nothing left to wait for.
+		e.emitHeaderLocked()
 		e.closedAppIn = true
 		e.host.Log(leafabi.LevelDebug, "marked application input as closed")
 	}
@@ -206,7 +305,13 @@ func (e *streamEngine) Close(flags leafabi.CloseFlags) error {
 	return nil
 }
 
-func (e *streamEngine) Destroy() {}
+func (e *streamEngine) Destroy() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.deadline != nil {
+		e.deadline.Stop()
+	}
+}
 
 // --- datagram engine -------------------------------------------------------
 

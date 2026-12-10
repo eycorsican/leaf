@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	leafabi "leaf-plugins/leaf-abi-go"
 )
@@ -250,6 +251,130 @@ func TestStreamEnginePrefixesTheHeaderOnce(t *testing.T) {
 	}
 	if _, err := engine.Push(leafabi.SideApp, []byte("x")); err == nil {
 		t.Fatal("push(app) succeeded after the application side was closed")
+	}
+}
+
+// newWakingStreamEngine is a stream engine against a host that can be woken;
+// each wake arrives on the channel.
+func newWakingStreamEngine(t *testing.T) (*streamEngine, <-chan struct{}) {
+	t.Helper()
+	wakes := make(chan struct{}, 4)
+	engine, err := newStreamEngineWaking(testCreateArgs(), true, func() { wakes <- struct{}{} })
+	if err != nil {
+		t.Fatalf("newStreamEngine failed: %v", err)
+	}
+	t.Cleanup(engine.Destroy)
+	return engine, wakes
+}
+
+func pullNet(t *testing.T, engine leafabi.StreamEngine) []byte {
+	t.Helper()
+	out := make([]byte, 4096)
+	n, err := engine.Pull(leafabi.SideNet, out)
+	if err != nil {
+		t.Fatalf("pull(net) failed: %v", err)
+	}
+	return out[:n]
+}
+
+// A client that speaks first has its request ride with the header: one piece
+// on the wire, and no wake, because the host is there already.
+func TestStreamEngineHoldsTheHeaderForTheFirstBytes(t *testing.T) {
+	engine, wakes := newWakingStreamEngine(t)
+	if flags := engine.PollState(); flags.Has(leafabi.StateHasNetOutput) {
+		t.Fatalf("state = %#x, want the header held back", uint32(flags))
+	}
+	request := []byte("GET / HTTP/1.1\r\n\r\n")
+	if _, err := engine.Push(leafabi.SideApp, request); err != nil {
+		t.Fatalf("push(app) failed: %v", err)
+	}
+	want := append(append([]byte(nil), headerOf(t)...), request...)
+	if got := pullNet(t, engine); !bytes.Equal(got, want) {
+		t.Fatalf("net output = %q, want the header and the request together", got)
+	}
+	select {
+	case <-wakes:
+		t.Fatal("the deadline fired after the header had gone out")
+	case <-time.After(3 * headerWait):
+	}
+}
+
+// A client that waits for the server to speak first still gets its
+// connection: past the deadline the header goes out alone, and the host is
+// woken to send it.
+func TestStreamEngineSendsTheHeaderAloneAfterTheDeadline(t *testing.T) {
+	engine, wakes := newWakingStreamEngine(t)
+	select {
+	case <-wakes:
+	case <-time.After(time.Second):
+		t.Fatal("the host was never woken for the header")
+	}
+	if flags := engine.PollState(); !flags.Has(leafabi.StateHasNetOutput) {
+		t.Fatalf("state = %#x, want the header ready to send", uint32(flags))
+	}
+	if got := pullNet(t, engine); !bytes.Equal(got, headerOf(t)) {
+		t.Fatalf("net output = %q, want the header alone", got)
+	}
+
+	// And only once: what the application writes later goes out bare.
+	later := []byte("QUIT\r\n")
+	if _, err := engine.Push(leafabi.SideApp, later); err != nil {
+		t.Fatalf("push(app) failed: %v", err)
+	}
+	if got := pullNet(t, engine); !bytes.Equal(got, later) {
+		t.Fatalf("net output = %q, want %q", got, later)
+	}
+}
+
+// A host that cannot be woken would never come back for a header the timer
+// released, so it gets the header at once.
+func TestStreamEngineSendsTheHeaderAtOnceToAHostItCannotWake(t *testing.T) {
+	engine, err := newStreamEngineWaking(testCreateArgs(), false, func() {
+		t.Error("woke a host that cannot be woken")
+	})
+	if err != nil {
+		t.Fatalf("newStreamEngine failed: %v", err)
+	}
+	defer engine.Destroy()
+	if got := pullNet(t, engine); !bytes.Equal(got, headerOf(t)) {
+		t.Fatalf("net output = %q, want the header", got)
+	}
+}
+
+// An application that ends without writing has nothing left to wait for.
+func TestStreamEngineSendsTheHeaderWhenTheApplicationEndsFirst(t *testing.T) {
+	engine, _ := newWakingStreamEngine(t)
+	if err := engine.Close(leafabi.CloseApp); err != nil {
+		t.Fatalf("close(app) failed: %v", err)
+	}
+	if got := pullNet(t, engine); !bytes.Equal(got, headerOf(t)) {
+		t.Fatalf("net output = %q, want the header", got)
+	}
+}
+
+// TCP_FIRST_PAYLOAD_WAIT=false sends the header at once even to a host that
+// could be woken.
+func TestStreamEngineSendsTheHeaderAtOnceWithTheWaitOff(t *testing.T) {
+	saved := waitForFirstPayload
+	waitForFirstPayload = false
+	defer func() { waitForFirstPayload = saved }()
+
+	engine, err := newStreamEngine(testCreateArgs())
+	if err != nil {
+		t.Fatalf("newStreamEngine failed: %v", err)
+	}
+	defer engine.Destroy()
+	if got := pullNet(t, engine); !bytes.Equal(got, headerOf(t)) {
+		t.Fatalf("net output = %q, want the header", got)
+	}
+}
+
+func TestEnvBoolReadsTheSpellingsLeafDoes(t *testing.T) {
+	for value, want := range map[string]bool{"0": false, "off": false, "FALSE": false, "1": true, "on": true, "": true, "junk": true} {
+		t.Setenv("LEAF_TEST_BOOL", value)
+		if got := envBool("LEAF_TEST_BOOL", true); got != want {
+			t.Errorf("envBool(%q) = %v, want %v", value, got, want)
+		}
 	}
 }
 
