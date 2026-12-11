@@ -218,7 +218,7 @@ func newEngine(args leafabi.CreateArgs) (leafabi.StreamEngine, error) {
 		// A stream's Write frames the data, encrypts it and writes it to the
 		// conn underneath. The session's write lock is held over nothing more
 		// than that, and newTLSHandshake rules out renegotiation.
-		InlineWriteMax: 64 * 1024,
+		InlineWriteMax: 128 * 1024,
 	})
 }
 

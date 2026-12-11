@@ -142,11 +142,12 @@ type ConnEngineConfig struct {
 	MaxPendingAppInput int
 
 	// InlineWriteMax lets the engine call the wrapped conn's Write on the
-	// host's thread, inside Push, for application input of up to this many
-	// bytes, rather than handing it to a goroutine. That saves two thread
-	// handoffs a write, which is most of what a small write costs. Input
-	// larger than this, or that arrives before the handshake is done or while
-	// earlier input is still queued, takes the goroutine as before.
+	// host's thread, inside Push, rather than handing application input to a
+	// goroutine. That saves two thread handoffs a write, which is most of what
+	// a small write costs. It is the most one Push takes; the host offers the
+	// rest again, so a value below what the host relays at a time costs extra
+	// calls. Input that arrives before the handshake is done or while earlier
+	// input is still queued takes the goroutine as before.
 	//
 	// Set it only for a conn whose Write, once the handshake is done, waits
 	// for nothing but the conn underneath, which never blocks: not for the
@@ -490,7 +491,9 @@ func (e *ConnEngine) Push(side Side, input []byte) (int, error) {
 			return 0, nil
 		}
 		n := min(room, len(input))
-		if n > 0 && n <= e.inlineMax && e.canWriteInlineLocked() {
+		if n > 0 && e.inlineMax > 0 && e.canWriteInlineLocked() {
+			// The host offers what is beyond the limit again.
+			n = min(n, e.inlineMax)
 			e.writeInlineLocked(input[:n])
 			return n, nil
 		}

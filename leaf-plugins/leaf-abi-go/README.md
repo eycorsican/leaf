@@ -55,10 +55,10 @@ are what it is waiting on, and joins them in `Destroy` as the ABI requires.
 
 Those goroutines cost a thread handoff each way, which for most traffic is more
 than the protocol's own work. `InlineWriteMax` saves the pair on the sending
-side: application input up to that size is written to the wrapped conn on the
-host's thread, inside `Push`. It is off by default, and only for a conn whose
-`Write` never waits for the peer once the handshake is done. Watch for TLS
-renegotiation, which uTLS turns on along with a browser fingerprint;
+side: application input is written to the wrapped conn on the host's thread,
+inside `Push`, up to that much at a time. It is off by default, and only for a
+conn whose `Write` never waits for the peer once the handshake is done. Watch
+for TLS renegotiation, which uTLS turns on along with a browser fingerprint;
 `anytls-cabi-go` turns it off again.
 
 `InlineRead` does the same on the receiving side: `Pull` calls the wrapped

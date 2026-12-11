@@ -1001,19 +1001,31 @@ func TestConnEngineInlineWriteIsDoneWhenPushReturns(t *testing.T) {
 	}
 }
 
-// Input over the limit goes to the write loop, and what follows queues behind
-// it however small it is: neither overtakes, and neither holds up Push.
+// Input from before the handshake was done goes to the write loop, and what
+// follows queues behind it: neither overtakes, and neither holds up Push.
 func TestConnEngineInlineWriteDoesNotOvertakeTheWriteLoop(t *testing.T) {
 	release := make(chan struct{})
-	engine := newInlineEngine(t, 4, func(inner net.Conn) (net.Conn, error) {
-		return &stallingConn{Conn: inner, release: release}, nil
-	})
-	defer engine.Destroy()
 	var once sync.Once
 	unstall := func() { once.Do(func() { close(release) }) }
+	handshake := make(chan struct{})
+	engine, err := NewConnEngine(ConnEngineConfig{
+		Wrap: func(inner net.Conn) (net.Conn, error) {
+			return &stallingConn{Conn: inner, release: release}, nil
+		},
+		Handshake: func(net.Conn) error {
+			<-handshake
+			return nil
+		},
+		InlineWriteMax: 1024,
+	})
+	if err != nil {
+		t.Fatalf("NewConnEngine failed: %v", err)
+	}
+	defer engine.Destroy()
 	defer unstall()
 
-	pushAll(t, engine, "large-")
+	pushAll(t, engine, "early-")
+	close(handshake)
 	// Wait for the loop to take it, so that appIn is empty and only `writing`
 	// says there is something ahead.
 	deadline := time.Now().Add(2 * time.Second)
@@ -1032,8 +1044,8 @@ func TestConnEngineInlineWriteDoesNotOvertakeTheWriteLoop(t *testing.T) {
 	pushAll(t, engine, "ab")
 	pushAll(t, engine, "cd")
 	unstall()
-	if got := pullNetUntil(t, engine, 10); got != "large-abcd" {
-		t.Fatalf("network output = %q, want %q", got, "large-abcd")
+	if got := pullNetUntil(t, engine, 10); got != "early-abcd" {
+		t.Fatalf("network output = %q, want %q", got, "early-abcd")
 	}
 }
 
@@ -1044,6 +1056,26 @@ type writeFuncConn struct {
 }
 
 func (c *writeFuncConn) Write(p []byte) (int, error) { return c.write(c.Conn, p) }
+
+// Input over the limit is not a reason to go the slow way: the engine takes the
+// limit at once and leaves the rest with the host.
+func TestConnEngineInlineWriteTakesUpToTheLimit(t *testing.T) {
+	engine := newInlineEngine(t, 4, func(inner net.Conn) (net.Conn, error) { return inner, nil })
+	defer engine.Destroy()
+	for _, step := range []struct{ input, want string }{
+		{"0123456789", "0123"}, {"456789", "4567"}, {"89", "89"},
+	} {
+		n, err := engine.Push(SideApp, []byte(step.input))
+		if err != nil || n != len(step.want) {
+			t.Fatalf("push(app, %q) = %d, %v; want %d", step.input, n, err, len(step.want))
+		}
+		out := make([]byte, 16)
+		n, err = engine.Pull(SideNet, out)
+		if err != nil || string(out[:n]) != step.want {
+			t.Fatalf("pull(net) = %q, %v; want %q at once", out[:n], err, step.want)
+		}
+	}
+}
 
 func TestConnEngineInlineWriteFailureIsFatal(t *testing.T) {
 	engine := newInlineEngine(t, 16, func(inner net.Conn) (net.Conn, error) {
@@ -1092,10 +1124,10 @@ func TestConnEngineInlineWritePanicLeavesTheEngineUsable(t *testing.T) {
 	engine.Destroy()
 }
 
-// Writes on both sides of the limit, mixed, over a real TLS session with the
+// Writes on both sides of the limit, over a real TLS session with the
 // echo coming back at the same time: the bytes arrive in order and nothing
 // waits for ever.
-func TestConnEngineInlineWritesMixWithQueuedOnes(t *testing.T) {
+func TestConnEngineInlineWritesOfAnySizeKeepTheirOrder(t *testing.T) {
 	client, server := tcpPair(t)
 	defer server.Close()
 	go func() {

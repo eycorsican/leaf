@@ -43,7 +43,7 @@ func newEngine(args leafabi.CreateArgs) (leafabi.StreamEngine, error) {
 		NetOutputSize: 16 * 1024,
 		// As tls-go and the other plugins do. Reads stay on the read loop, which
 		// is what a conn with goroutines of its own, such as anytls's, costs.
-		InlineWriteMax: 64 * 1024,
+		InlineWriteMax: 128 * 1024,
 	})
 }
 

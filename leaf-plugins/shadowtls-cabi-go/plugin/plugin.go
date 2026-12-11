@@ -162,7 +162,7 @@ func newEngine(args leafabi.CreateArgs) (leafabi.StreamEngine, error) {
 		// then. Writing large input here too costs a few percent of peak
 		// throughput, since the tagging no longer overlaps with the host's
 		// work, and saves about a fifth of the CPU a byte takes.
-		InlineWriteMax: 64 * 1024,
+		InlineWriteMax: 128 * 1024,
 		// Its Read takes one record at a time and reads no further. It cannot
 		// stop halfway -- it answers any failure with an alert -- so it is
 		// called only when a whole record is there. The frames it skips, left
