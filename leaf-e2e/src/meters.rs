@@ -512,16 +512,20 @@ async fn cpu_cost(net: Net) -> Result<Measurement> {
     })
 }
 
-/// Processes other than this one that carry part of the measured path.
+/// Processes other than this one that carry part of the measured path, each
+/// with the memory it held when it was registered: started, and carrying
+/// nothing yet.
 ///
 /// A case runs in a process of its own, so a registry for the process is a
 /// registry for the case.
-static ON_PATH: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+static ON_PATH: std::sync::Mutex<Vec<(u32, Option<u64>)>> = std::sync::Mutex::new(Vec::new());
 
-/// Counts a process's processor time as part of the measured path for as long
-/// as the returned guard lives.
+/// Counts a process's processor time and memory as part of the measured path
+/// for as long as the returned guard lives. Called once the process is ready,
+/// so that what it holds then is its memory with no connection.
 pub fn on_path(pid: u32) -> OnPath {
-    ON_PATH.lock().unwrap().push(pid);
+    let idle = process_memory_bytes(pid).ok();
+    ON_PATH.lock().unwrap().push((pid, idle));
     OnPath(pid)
 }
 
@@ -530,8 +534,72 @@ pub struct OnPath(u32);
 
 impl Drop for OnPath {
     fn drop(&mut self) {
-        ON_PATH.lock().unwrap().retain(|pid| *pid != self.0);
+        ON_PATH.lock().unwrap().retain(|(pid, _)| *pid != self.0);
     }
+}
+
+fn on_path_pids() -> Vec<u32> {
+    ON_PATH
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(pid, _)| *pid)
+        .collect()
+}
+
+/// The memory of the processes on the path, and what they held when they were
+/// registered, in bytes.
+///
+/// Memory is the footprint on macOS -- what iOS holds a network extension's
+/// limit against -- and the resident set elsewhere.
+pub(crate) fn apart_memory_bytes() -> Result<(u64, u64)> {
+    let path = ON_PATH.lock().unwrap().clone();
+    anyhow::ensure!(
+        !path.is_empty(),
+        "nothing on the measured path runs as a process of its own"
+    );
+    path.into_iter()
+        .try_fold((0, 0), |(now, idle), (pid, at_start)| {
+            let at_start = at_start
+                .with_context(|| format!("process {} had no memory reading at start", pid))?;
+            let current = process_memory_bytes(pid)
+                .with_context(|| format!("reading the memory of process {}", pid))?;
+            Ok((now + current, idle + at_start))
+        })
+}
+
+#[cfg(target_os = "macos")]
+fn process_memory_bytes(pid: u32) -> Result<u64> {
+    // Safety: the call fills a structure this function owns.
+    unsafe {
+        let mut info = std::mem::zeroed::<libc::rusage_info_v2>();
+        let status = libc::proc_pid_rusage(
+            pid as libc::c_int,
+            libc::RUSAGE_INFO_V2,
+            &mut info as *mut libc::rusage_info_v2 as *mut libc::rusage_info_t,
+        );
+        if status != 0 {
+            bail!("proc_pid_rusage: {}", std::io::Error::last_os_error());
+        }
+        Ok(info.ri_phys_footprint)
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn process_memory_bytes(pid: u32) -> Result<u64> {
+    let status = std::fs::read_to_string(format!("/proc/{}/status", pid))?;
+    let kib = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))
+        .and_then(|rest| rest.split_whitespace().next())
+        .context("no VmRSS in /proc/<pid>/status")?
+        .parse::<u64>()?;
+    Ok(kib * 1024)
+}
+
+#[cfg(not(unix))]
+fn process_memory_bytes(_pid: u32) -> Result<u64> {
+    bail!("reading another process's memory is not implemented here")
 }
 
 /// This process's processor time, and that of every process on the path.
@@ -540,7 +608,7 @@ impl Drop for OnPath {
 /// that side look cheaper than it is.
 #[cfg(unix)]
 pub(crate) fn path_cpu_seconds() -> Result<f64> {
-    let pids = ON_PATH.lock().unwrap().clone();
+    let pids = on_path_pids();
     let mut total = cpu_seconds();
     for pid in pids {
         total += process_cpu_seconds(pid)
@@ -557,7 +625,7 @@ pub(crate) fn path_cpu_seconds() -> Result<f64> {
 /// either.
 #[cfg(unix)]
 pub(crate) fn apart_cpu_seconds() -> Result<f64> {
-    let pids = ON_PATH.lock().unwrap().clone();
+    let pids = on_path_pids();
     anyhow::ensure!(
         !pids.is_empty(),
         "nothing on the measured path runs as a process of its own"

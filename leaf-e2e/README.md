@@ -346,6 +346,18 @@ many bytes as it asks for, on a connection kept alive:
   and fails the measurement.
 * `interactive`: the slowest tenth of thirty small exchanges while another
   connection downloads.
+* `idle-memory`: the client's memory while it holds a thousand idle
+  connections, each past a first exchange. On macOS that is the footprint,
+  which is what iOS holds a network extension's limit against; elsewhere, the
+  resident set.
+* `connection-memory`: what each of those connections adds to the client as it
+  was when it started, before its first connection.
+
+The memory meters do not depend on the link and run behind `broadband` only.
+They open their thousand connections once, in the warm-up, and hold them for
+the rest: opening and closing a thousand connections a repetition leaves every
+hop's sockets in TIME_WAIT, thirty seconds on a Mac, and ran the machine out of
+ephemeral ports by the second side.
 
 Transfer meters come out close to 1.0 behind a link unless something is badly
 wrong, and that is the honest answer to "is it slower in use". The processor

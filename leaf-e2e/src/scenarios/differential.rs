@@ -485,7 +485,8 @@ pub fn scenarios() -> Vec<Scenario> {
 const REALISTIC: &[&str] = &[CALIBRATION, TROJAN_TLS, "anytls", "shadowtls"];
 
 /// `real/<link>/<candidate>/<meter>`: the topologies of [`REALISTIC`] behind
-/// each simulated link, with the meters of [`crate::real`].
+/// each simulated link, with the meters of [`crate::real`]; the idle ones
+/// behind the first link only.
 ///
 /// They run in real time -- seconds a measurement -- and against another
 /// project's release build, so they are soak cases, and skipped in a debug
@@ -500,8 +501,12 @@ fn realistic_scenarios() -> Vec<Scenario> {
         let mut fixtures = candidate.group.fixtures();
         fixtures.push(Fixture::LeafCli);
         let toolchains = toolchain_tags(&fixtures);
-        for &profile in link::PROFILES {
-            for meter in real::all() {
+        for (index, &profile) in link::PROFILES.iter().enumerate() {
+            let mut meters = real::all();
+            if index == 0 {
+                meters.extend(real::idle());
+            }
+            for meter in meters {
                 let group = candidate.group;
                 let kind = if candidate.name == CALIBRATION {
                     Tag::Native
@@ -534,6 +539,10 @@ fn realistic_scenarios() -> Vec<Scenario> {
 
 async fn measure_behind(group: Group, meter: Meter, profile: link::Profile) -> Result<()> {
     link::set_current(Some(profile));
+    // Before anything starts, so that the proxy clients inherit it: the memory
+    // meters hold a thousand connections, four descriptors each in this
+    // process and two in a client.
+    crate::load::file_limit();
     measure(group, meter).await
 }
 

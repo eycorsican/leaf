@@ -100,6 +100,11 @@ impl Socks5 {
         Self { proxy }
     }
 
+    /// The proxy this client goes through.
+    pub fn proxy(&self) -> SocketAddr {
+        self.proxy
+    }
+
     /// Opens a proxied TCP connection.
     pub async fn connect(&self, target: impl Into<Target>) -> Result<TcpStream> {
         let target = target.into();

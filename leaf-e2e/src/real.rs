@@ -17,7 +17,15 @@
 //!   in battery once the link is the limit;
 //! * `video`: processor time while a video plays, one segment a second;
 //! * `interactive`: small exchanges while a download fills the link, the
-//!   slowest tenth of them.
+//!   slowest tenth of them;
+//! * `idle-memory`: the client's memory while it holds a thousand idle
+//!   connections, which is what a phone's limit on a network extension is
+//!   held against;
+//! * `connection-memory`: what each of those connections adds to the client
+//!   as it was when it started.
+//!
+//! The memory meters do not depend on the link, so they run behind one only;
+//! see [`idle`].
 //!
 //! On a link the transfer meters come out close to 1.0 for anything that is
 //! not badly broken, which is the honest answer to "is it slower in use". The
@@ -74,11 +82,30 @@ pub const INTERACTIVE: Meter = Meter {
     budget: Budget::AtMost(3.0),
 };
 
+pub const IDLE_MEMORY: Meter = Meter {
+    name: "idle-memory",
+    run: |net| Box::pin(idle_memory(net)) as MeasurementFuture,
+    budget: Budget::AtMost(3.0),
+};
+
+pub const CONNECTION_MEMORY: Meter = Meter {
+    name: "connection-memory",
+    run: |net| Box::pin(connection_memory(net)) as MeasurementFuture,
+    budget: Budget::AtMost(5.0),
+};
+
+/// The meters that run behind every link.
 pub fn all() -> Vec<Meter> {
     let mut meters = vec![FIRST_BYTE, PAGE_LOAD, DOWNLOAD, INTERACTIVE];
     #[cfg(unix)]
     meters.extend([DOWNLOAD_CPU, VIDEO]);
     meters
+}
+
+/// The meters about connections that carry nothing, which the link makes no
+/// difference to: they run behind the first one only.
+pub fn idle() -> Vec<Meter> {
+    vec![IDLE_MEMORY, CONNECTION_MEMORY]
 }
 
 /// The link the case is running behind. The meters size their transfers by
@@ -321,6 +348,97 @@ async fn interactive(net: Net) -> Result<Measurement> {
         name: "interactive",
         value: times[times.len() * 9 / 10],
         unit: "ms",
+    })
+}
+
+/// How many idle connections the memory meters hold.
+const IDLE_CONNECTIONS: usize = 1000;
+
+/// How many of them are being opened at once: enough to open a thousand
+/// quickly, few enough for any listener's backlog.
+const OPENING_AT_ONCE: usize = 64;
+
+/// The idle connections, held for the deployment whose proxy they go through.
+///
+/// They are opened once, by the first repetition, and every one after reads
+/// the memory again. Opening and closing a thousand connections a repetition
+/// would leave each hop's sockets waiting out TIME_WAIT -- thirty seconds on a
+/// Mac -- and run the machine out of ephemeral ports by the second side.
+static HELD: tokio::sync::Mutex<Option<(std::net::SocketAddr, Vec<TcpStream>)>> =
+    tokio::sync::Mutex::const_new(None);
+
+/// Makes sure [`IDLE_CONNECTIONS`] connections are held through the proxy
+/// `net` goes through, then gives the client's memory time to settle.
+async fn hold_idle(net: &Net) -> Result<()> {
+    let proxy = net.socks.proxy();
+    let mut held = HELD.lock().await;
+    if !matches!(held.as_ref(), Some((through, _)) if *through == proxy) {
+        // Those of a deployment that is gone go first.
+        *held = None;
+        *held = Some((proxy, open_idle(net).await?));
+    }
+    drop(held);
+    // Long enough for a garbage collector's next cycle, and for anything a
+    // connection's setup left behind to go: an engine of the Go SDK gives its
+    // buffers back within two seconds of going quiet.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    Ok(())
+}
+
+/// Opens [`IDLE_CONNECTIONS`] connections, each through a first exchange so
+/// that the proxy has set up all it keeps for one.
+async fn open_idle(net: &Net) -> Result<Vec<TcpStream>> {
+    let gate = Arc::new(tokio::sync::Semaphore::new(OPENING_AT_ONCE));
+    let mut opening = Vec::with_capacity(IDLE_CONNECTIONS);
+    for _ in 0..IDLE_CONNECTIONS {
+        let gate = Arc::clone(&gate);
+        let net = net.clone();
+        opening.push(tokio::spawn(async move {
+            let _turn = gate.acquire_owned().await?;
+            let mut stream = open(&net).await?;
+            fetch(&mut stream, 1024).await?;
+            Ok::<_, anyhow::Error>(stream)
+        }));
+    }
+    let mut held = Vec::with_capacity(IDLE_CONNECTIONS);
+    for (index, stream) in opening.into_iter().enumerate() {
+        held.push(
+            stream
+                .await?
+                .with_context(|| format!("opening idle connection {}", index))?,
+        );
+    }
+    Ok(held)
+}
+
+fn mebibytes(bytes: u64) -> f64 {
+    bytes as f64 / (1024.0 * 1024.0)
+}
+
+async fn idle_memory(net: Net) -> Result<Measurement> {
+    hold_idle(&net).await?;
+    let (now, at_start) = crate::meters::apart_memory_bytes()?;
+    eprintln!(
+        "leaf-e2e: idle-memory: {:.1} MiB with {} idle connections, {:.1} MiB at start",
+        mebibytes(now),
+        IDLE_CONNECTIONS,
+        mebibytes(at_start)
+    );
+    Ok(Measurement {
+        name: "idle-memory",
+        value: mebibytes(now),
+        unit: "MiB",
+    })
+}
+
+/// Measured from the client as it started, before the first connection.
+async fn connection_memory(net: Net) -> Result<Measurement> {
+    hold_idle(&net).await?;
+    let (now, at_start) = crate::meters::apart_memory_bytes()?;
+    Ok(Measurement {
+        name: "connection-memory",
+        value: now.saturating_sub(at_start) as f64 / 1024.0 / IDLE_CONNECTIONS as f64,
+        unit: "KiB",
     })
 }
 
