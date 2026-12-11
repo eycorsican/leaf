@@ -7,6 +7,9 @@ use std::time::Duration;
 use futures::ready;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+/// How much a direction carries before its buffer grows.
+const GROW_AFTER: u64 = 512 * 1024;
+
 #[derive(Debug)]
 pub struct CopyBuffer {
     read_done: bool,
@@ -15,6 +18,8 @@ pub struct CopyBuffer {
     cap: usize,
     amt: u64,
     buf: Box<[u8]>,
+    /// What `buf` grows to on a bulk transfer, if it is larger.
+    grow_to: usize,
 }
 
 impl CopyBuffer {
@@ -26,6 +31,7 @@ impl CopyBuffer {
             cap: 0,
             amt: 0,
             buf: vec![0; 2 * 1024].into_boxed_slice(),
+            grow_to: 0,
         }
     }
 
@@ -41,7 +47,31 @@ impl CopyBuffer {
             cap: 0,
             amt: 0,
             buf: buf.into_boxed_slice(),
+            grow_to: 0,
         })
+    }
+
+    /// Lets the buffer grow to `size` once enough was transferred to call it a
+    /// bulk transfer. Those go faster with fewer, larger reads and writes; the
+    /// many connections that carry little keep the small buffer.
+    pub fn grow_to(mut self, size: usize) -> Self {
+        self.grow_to = size;
+        self
+    }
+
+    /// Only for when the buffer is empty: its content is not kept.
+    fn grow_if_due(&mut self) {
+        if self.buf.len() >= self.grow_to || self.amt < GROW_AFTER {
+            return;
+        }
+        let mut buf = Vec::new();
+        if buf.try_reserve_exact(self.grow_to).is_ok() {
+            buf.resize(self.grow_to, 0);
+            self.buf = buf.into_boxed_slice();
+        } else {
+            // Short of memory. The buffer there is does the job.
+            self.grow_to = 0;
+        }
     }
 
     pub fn amount_transferred(&self) -> u64 {
@@ -62,6 +92,7 @@ impl CopyBuffer {
             // If our buffer is empty, then we need to read some data to
             // continue.
             if self.pos == self.cap && !self.read_done {
+                self.grow_if_due();
                 let me = &mut *self;
                 let mut buf = ReadBuf::new(&mut me.buf);
 
@@ -268,6 +299,7 @@ pub async fn copy_buf_bidirectional_with_timeout<A, B>(
     a: &mut A,
     b: &mut B,
     size: usize,
+    bulk_size: usize,
     a_to_b_timeout_duration: Duration,
     b_to_a_timeout_duration: Duration,
 ) -> Result<(u64, u64), std::io::Error>
@@ -278,8 +310,8 @@ where
     CopyBidirectional {
         a,
         b,
-        a_to_b: TransferState::Running(CopyBuffer::new_with_capacity(size)?),
-        b_to_a: TransferState::Running(CopyBuffer::new_with_capacity(size)?),
+        a_to_b: TransferState::Running(CopyBuffer::new_with_capacity(size)?.grow_to(bulk_size)),
+        b_to_a: TransferState::Running(CopyBuffer::new_with_capacity(size)?.grow_to(bulk_size)),
         a_to_b_count: 0,
         b_to_a_count: 0,
         a_to_b_delay: None,
@@ -288,4 +320,69 @@ where
         b_to_a_timeout_duration,
     }
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Reads a counting pattern of `left` bytes, and keeps the size of every
+    /// buffer it is given.
+    struct Source {
+        left: usize,
+        next: u8,
+        sizes: Vec<usize>,
+    }
+
+    impl AsyncRead for Source {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            self.sizes.push(buf.remaining());
+            let n = buf.remaining().min(self.left);
+            for _ in 0..n {
+                buf.put_slice(&[self.next]);
+                self.next = self.next.wrapping_add(1);
+            }
+            self.left -= n;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    async fn copy(mut buffer: CopyBuffer, len: usize) -> Vec<usize> {
+        let mut source = Source {
+            left: len,
+            next: 0,
+            sizes: Vec::new(),
+        };
+        let mut sink = Vec::new();
+        let n = futures::future::poll_fn(|cx| {
+            buffer.poll_copy(cx, Pin::new(&mut source), Pin::new(&mut sink))
+        })
+        .await
+        .unwrap();
+        assert_eq!(n as usize, len);
+        assert_eq!(sink.len(), len);
+        assert!(sink.iter().enumerate().all(|(i, b)| *b == i as u8));
+        source.sizes
+    }
+
+    #[tokio::test]
+    async fn the_buffer_grows_on_a_bulk_transfer_only() {
+        const KIB: usize = 1024;
+        let buffer = || CopyBuffer::new_with_capacity(32 * KIB).unwrap();
+
+        let sizes = copy(buffer().grow_to(64 * KIB), 2048 * KIB).await;
+        assert!(sizes[..16].iter().all(|n| *n == 32 * KIB));
+        assert!(sizes[16..].iter().all(|n| *n == 64 * KIB));
+
+        let sizes = copy(buffer().grow_to(64 * KIB), 500 * KIB).await;
+        assert!(sizes.iter().all(|n| *n == 32 * KIB));
+
+        // Not above what it starts with: never smaller than that.
+        let sizes = copy(buffer().grow_to(16 * KIB), 2048 * KIB).await;
+        assert!(sizes.iter().all(|n| *n == 32 * KIB));
+    }
 }

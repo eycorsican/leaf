@@ -73,6 +73,12 @@ lazy_static! {
         get_env_var_or("LINK_BUFFER_SIZE", 16)
     };
 
+    /// What the relay buffer of a direction grows to after 512 KiB, in KiB.
+    /// Here it does not grow.
+    pub static ref LINK_BULK_BUFFER_SIZE: usize = {
+        get_env_var_or("LINK_BULK_BUFFER_SIZE", 16)
+    };
+
     /// Receive buffer for a UDP datagram, in KiB. A datagram larger than this
     /// is truncated; small on iOS for the same reason as LINK_BUFFER_SIZE.
     pub static ref DATAGRAM_BUFFER_SIZE: usize = {
@@ -103,6 +109,12 @@ lazy_static! {
     /// about a third of what it does at 32.
     pub static ref LINK_BUFFER_SIZE: usize = {
         get_env_var_or("LINK_BUFFER_SIZE", 32)
+    };
+
+    /// What the relay buffer of a direction grows to after 512 KiB, in KiB.
+    /// No growth if it is not above LINK_BUFFER_SIZE.
+    pub static ref LINK_BULK_BUFFER_SIZE: usize = {
+        get_env_var_or("LINK_BULK_BUFFER_SIZE", 64)
     };
 
     /// Receive buffer for a UDP datagram, in KiB. 64 holds the largest
