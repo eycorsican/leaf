@@ -156,7 +156,7 @@ output.
 | -- | `TCP_INBOUND_ABORT_ON_CLOSE` | leaf's own option, inherited by the nodes a case starts. Turning it on runs the suite against inbound sockets that are reset rather than closed |
 | -- | `LEAF_CONFORMANCE_DESCRIPTOR` | Which descriptor the conformance plugin publishes; set per case, not by hand |
 | `--timeout-scale <f>` | `LEAF_E2E_TIMEOUT_SCALE` | Multiplies every deadline; for slow or sanitized runs |
-| -- | `TCP_FIRST_PAYLOAD_WAIT`, `LINK_BUFFER_SIZE` | leaf's own options, which the suite sets to `false` and `32` -- no wait for the first payload, and the relay buffer sing-box uses -- unless the environment already sets them |
+| -- | `TCP_FIRST_PAYLOAD_WAIT`, `LINK_BUFFER_SIZE`, `LINK_BULK_BUFFER_SIZE` | leaf's own options, which the suite sets to `false`, `32` and `64` -- no wait for the first payload, and the relay buffers sing-box uses -- unless the environment already sets them |
 | -- | `LEAF_E2E_STRESS_JOBS` | How many `stress` cases run at once (default 2), whatever `--test-threads` says: more of them exhaust loopback ports on macOS |
 | `--in-process` | `LEAF_E2E_IN_PROCESS=1` | Runs cases in the harness process, for a debugger; use with `--test-threads 1` |
 | -- | `LEAF_E2E_BULK_BYTES` | How much the bulk behaviour moves (default 4 MiB). Raise it for a soak run |

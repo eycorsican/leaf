@@ -814,6 +814,7 @@ loopback.
 | `UDP_SESSION_TIMEOUT` | Seconds before an idle UDP session ends | `30` |
 | `UDP_SESSION_TIMEOUT_CHECK_INTERVAL` | Seconds between checks | `10` |
 | `LINK_BUFFER_SIZE` | Relay buffer for each direction of a TCP connection, KiB | `32` (iOS `16`) |
+| `LINK_BULK_BUFFER_SIZE` | What that buffer grows to once a direction has carried 512 KiB, KiB; no growth if it is not above `LINK_BUFFER_SIZE` | `64` (iOS `16`) |
 | `DATAGRAM_BUFFER_SIZE` | Receive buffer for one UDP datagram, KiB; a larger datagram is truncated | `64` (iOS `2`) |
 | `UDP_UPLINK_CHANNEL_SIZE`, `UDP_DOWNLINK_CHANNEL_SIZE` | Queued datagrams per direction | `256` |
 

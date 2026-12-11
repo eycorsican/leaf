@@ -302,9 +302,11 @@ fn trial_for(
 ///   of what a meter would see.
 /// * `LINK_BUFFER_SIZE=32`: the relay buffer sing-box's standard build uses
 ///   (its iOS build uses 16), whatever leaf's default for this platform is.
+/// * `LINK_BULK_BUFFER_SIZE=64`: what sing-box goes on with after 512 KB.
 const LEAF_TEST_DEFAULTS: &[(&str, &str)] = &[
     ("TCP_FIRST_PAYLOAD_WAIT", "false"),
     ("LINK_BUFFER_SIZE", "32"),
+    ("LINK_BULK_BUFFER_SIZE", "64"),
 ];
 
 /// The [`LEAF_TEST_DEFAULTS`] the environment does not already set.
