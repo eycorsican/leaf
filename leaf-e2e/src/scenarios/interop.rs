@@ -304,6 +304,7 @@ impl Origins {
             tcp_source: self.source.addr(),
             tcp_discard: self.discard.addr(),
             udp_origin: self.udp.addr(),
+            tcp_serve: None,
         };
         // Client first: it has to stop before anything it talks to.
         let mut nodes = vec![client];

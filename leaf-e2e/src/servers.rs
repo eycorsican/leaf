@@ -182,6 +182,42 @@ impl Origin {
         Ok(Self { addr, task })
     }
 
+    /// Answers each request with as many bytes as it asks for: the request is
+    /// the size, a little-endian u64, and the answer follows it at once. The
+    /// connection stays open for the next request until the client closes it,
+    /// as an HTTP server keeps one alive.
+    pub async fn tcp_serve() -> Result<Self> {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let addr = listener.local_addr()?;
+        let task = tokio::spawn(async move {
+            let block = std::sync::Arc::new(source_block());
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let block = std::sync::Arc::clone(&block);
+                tokio::spawn(async move {
+                    let _ = stream.set_nodelay(true);
+                    let mut request = [0u8; 8];
+                    while tokio::io::AsyncReadExt::read_exact(&mut stream, &mut request)
+                        .await
+                        .is_ok()
+                    {
+                        let mut left = u64::from_le_bytes(request) as usize;
+                        while left > 0 {
+                            let n = left.min(block.len());
+                            if stream.write_all(&block[..n]).await.is_err() {
+                                return;
+                            }
+                            left -= n;
+                        }
+                    }
+                });
+            }
+        });
+        Ok(Self { addr, task })
+    }
+
     /// Echoes every datagram back to its sender.
     pub async fn udp_echo() -> Result<Self> {
         let socket = UdpSocket::bind(("127.0.0.1", 0)).await?;

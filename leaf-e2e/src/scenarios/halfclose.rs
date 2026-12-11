@@ -308,5 +308,6 @@ fn probe_net(socks: std::net::SocketAddr) -> Net {
         tcp_source: unused,
         tcp_discard: unused,
         udp_origin: unused,
+        tcp_serve: None,
     }
 }

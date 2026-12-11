@@ -22,9 +22,12 @@ use crate::differential::{
     compare, compare_cost, Behaviour, Deployment, DeploymentFuture, Meter, Net, Topology,
 };
 use crate::fixtures::Fixture;
+use crate::link;
 use crate::meters;
 use crate::net;
 use crate::node::{cfg, Node, ENV_LOG_LEVEL};
+use crate::process::CliNode;
+use crate::real;
 use crate::scenario::{boxed, Scenario, Tag};
 use crate::servers::{Origin, TlsSite};
 use crate::tls;
@@ -472,7 +475,66 @@ pub fn scenarios() -> Vec<Scenario> {
             scenarios.push(scenario);
         }
     }
+    scenarios.extend(realistic_scenarios());
     scenarios
+}
+
+/// The candidates measured against the implementation they come from, and
+/// leaf without a plugin against the same: the ones the realistic meters run
+/// on.
+const REALISTIC: &[&str] = &[CALIBRATION, TROJAN_TLS, "anytls", "shadowtls"];
+
+/// `real/<link>/<candidate>/<meter>`: the topologies of [`REALISTIC`] behind
+/// each simulated link, with the meters of [`crate::real`].
+///
+/// They run in real time -- seconds a measurement -- and against another
+/// project's release build, so they are soak cases, and skipped in a debug
+/// build like the perf cases that compare with sing-box.
+fn realistic_scenarios() -> Vec<Scenario> {
+    let mut scenarios = Vec::new();
+    for candidate in candidates() {
+        if !REALISTIC.contains(&candidate.name) {
+            continue;
+        }
+        // The leaf side runs as the leaf binary.
+        let mut fixtures = candidate.group.fixtures();
+        fixtures.push(Fixture::LeafCli);
+        let toolchains = toolchain_tags(&fixtures);
+        for &profile in link::PROFILES {
+            for meter in real::all() {
+                let group = candidate.group;
+                let kind = if candidate.name == CALIBRATION {
+                    Tag::Native
+                } else {
+                    Tag::Plugin
+                };
+                let mut tags = vec![kind, Tag::Slow, Tag::Soak];
+                tags.extend(toolchains.iter().copied());
+                let mut scenario = Scenario::new(
+                    format!("real/{}/{}/{}", profile.name, candidate.name, meter.name),
+                    "real",
+                    move || boxed(measure_behind(group, meter, profile)),
+                )
+                .tags(tags)
+                .needs(fixtures.clone())
+                .env(ENV_LOG_LEVEL, "info")
+                .timeout(Duration::from_secs(300));
+                if cfg!(debug_assertions) {
+                    scenario = scenario.skip(
+                        "measured against another project's release build, so only a \
+                         release build of this suite says anything: cargo test --release",
+                    );
+                }
+                scenarios.push(scenario);
+            }
+        }
+    }
+    scenarios
+}
+
+async fn measure_behind(group: Group, meter: Meter, profile: link::Profile) -> Result<()> {
+    link::set_current(Some(profile));
+    measure(group, meter).await
 }
 
 /// The candidate whose differential cases run with leaf's default wait for
@@ -568,6 +630,7 @@ async fn deploy_shadowsocks(outbound: Stage) -> Result<Deployment> {
         tcp_source: tcp_source.addr(),
         tcp_discard: tcp_discard.addr(),
         udp_origin: udp_origin.addr(),
+        tcp_serve: None,
     };
     // Client first: it has to stop before the server it talks to.
     Ok(Deployment::new(
@@ -634,6 +697,7 @@ async fn deploy_socks5(outbound: Stage, auth: bool) -> Result<Deployment> {
         tcp_source: tcp_source.addr(),
         tcp_discard: tcp_discard.addr(),
         udp_origin: udp_origin.addr(),
+        tcp_serve: None,
     };
     Ok(Deployment::new(
         net,
@@ -690,6 +754,7 @@ async fn deploy_tls_chain(tls_stage: Stage, trojan_stage: Stage) -> Result<Deplo
         tcp_source: tcp_source.addr(),
         tcp_discard: tcp_discard.addr(),
         udp_origin: udp_origin.addr(),
+        tcp_serve: None,
     };
     Ok(Deployment::new(
         net,
@@ -706,13 +771,15 @@ async fn origins() -> Result<(Vec<Origin>, impl FnOnce(SocketAddr) -> Net)> {
     let sink = Origin::tcp_sink(SINK_BYTES).await?;
     let source = Origin::tcp_source().await?;
     let discard = Origin::tcp_discard(meters::STREAM_BYTES).await?;
+    let serve = Origin::tcp_serve().await?;
     let net = {
-        let (tcp, udp, sink, source, discard) = (
+        let (tcp, udp, sink, source, discard, serve) = (
             tcp.addr(),
             udp.addr(),
             sink.addr(),
             source.addr(),
             discard.addr(),
+            serve.addr(),
         );
         move |socks| Net {
             socks: Socks5::new(socks),
@@ -721,9 +788,10 @@ async fn origins() -> Result<(Vec<Origin>, impl FnOnce(SocketAddr) -> Net)> {
             tcp_source: source,
             tcp_discard: discard,
             udp_origin: udp,
+            tcp_serve: Some(serve),
         }
     };
-    Ok((vec![tcp, udp, sink, source, discard], net))
+    Ok((vec![tcp, udp, sink, source, discard, serve], net))
 }
 
 /// `socks -> [null ->] shadowsocks -> leaf shadowsocks server -> direct -> origin`
@@ -776,7 +844,9 @@ async fn deploy_anytls(client: Stage) -> Result<Deployment> {
     let server = AnytlsServer::AnytlsGo
         .start(UPSTREAM_PASSWORD, None)
         .await?;
-    match client {
+    // Where the internet would be, when the case simulates a link.
+    let (server_addr, link) = link::dial(server.addr()).await?;
+    let deployment = match client {
         Stage::Native => {
             let socks = net::loopback(net::reserve_dual_port()?);
             let sing_box = UpstreamServer::sing_box_client(
@@ -785,8 +855,8 @@ async fn deploy_anytls(client: Stage) -> Result<Deployment> {
                 vec![json!({
                     "type": "anytls",
                     "tag": "anytls-out",
-                    "server": server.addr().ip().to_string(),
-                    "server_port": server.addr().port(),
+                    "server": server_addr.ip().to_string(),
+                    "server_port": server_addr.port(),
                     "password": UPSTREAM_PASSWORD,
                     "tls": { "enabled": true, "insecure": true },
                 })],
@@ -795,23 +865,21 @@ async fn deploy_anytls(client: Stage) -> Result<Deployment> {
             // The client first: it stops before the server it talks to.
             Deployment::new(net(socks), vec![], origins)
                 .keep(sing_box, true)?
-                .keep(server, false)
+                .keep(server, false)?
         }
         Stage::Plugin(fixture) => {
-            let node = Node::new("client")
-                .socks_inbound()?
-                .outbound(cfg::plugin(
-                    "anytls-out",
-                    &fixture.path()?,
-                    Some(server.addr()),
-                    &json!({ "password": UPSTREAM_PASSWORD, "insecure": true }).to_string(),
-                ))
-                .start()
-                .await?;
-            let net = net(node.socks_addr()?);
-            Deployment::new(net, vec![node], origins).keep(server, false)
+            let node = Node::new("client").socks_inbound()?.outbound(cfg::plugin(
+                "anytls-out",
+                &fixture.path()?,
+                Some(server_addr),
+                &json!({ "password": UPSTREAM_PASSWORD, "insecure": true }).to_string(),
+            ));
+            client_deployment(node, origins, net)
+                .await?
+                .keep(server, false)?
         }
-    }
+    };
+    Ok(deployment.hold(link))
 }
 
 /// `socks -> ShadowTLS v3 + shadowsocks client -> sing-box server -> origin`,
@@ -832,6 +900,7 @@ async fn deploy_shadowtls(client: Stage) -> Result<Deployment> {
             ss_backend: net::loopback(net::reserve_dual_port()?),
         })
         .await?;
+    let (server_addr, link) = link::dial(server.addr()).await?;
     let certificate = tls::self_signed()?.certificate_pem.clone();
 
     let deployment = match client {
@@ -844,8 +913,8 @@ async fn deploy_shadowtls(client: Stage) -> Result<Deployment> {
                     json!({
                         "type": "shadowsocks",
                         "tag": "ss-out",
-                        "server": server.addr().ip().to_string(),
-                        "server_port": server.addr().port(),
+                        "server": server_addr.ip().to_string(),
+                        "server_port": server_addr.port(),
                         "method": SS_METHOD,
                         "password": SS_PASSWORD,
                         "detour": "shadowtls-out",
@@ -853,8 +922,8 @@ async fn deploy_shadowtls(client: Stage) -> Result<Deployment> {
                     json!({
                         "type": "shadowtls",
                         "tag": "shadowtls-out",
-                        "server": server.addr().ip().to_string(),
-                        "server_port": server.addr().port(),
+                        "server": server_addr.ip().to_string(),
+                        "server_port": server_addr.port(),
                         "version": 3,
                         "password": UPSTREAM_PASSWORD,
                         "tls": {
@@ -887,17 +956,16 @@ async fn deploy_shadowtls(client: Stage) -> Result<Deployment> {
                 ))
                 .outbound(cfg::shadowsocks(
                     "ss-out",
-                    server.addr(),
+                    server_addr,
                     SS_METHOD,
                     SS_PASSWORD,
-                ))
-                .start()
-                .await?;
-            let net = net(node.socks_addr()?);
-            Deployment::new(net, vec![node], origins).keep(server, false)?
+                ));
+            client_deployment(node, origins, net)
+                .await?
+                .keep(server, false)?
         }
     };
-    Ok(deployment.hold(site))
+    Ok(deployment.hold(site).hold(link))
 }
 
 /// `socks -> trojan over TLS -> sing-box server -> origin`, where the client is
@@ -910,7 +978,9 @@ async fn deploy_trojan_tls(client: GoChain) -> Result<Deployment> {
         TROJAN_PASSWORD,
     )
     .await?;
-    match client {
+    // Where the internet would be, when the case simulates a link.
+    let (server_addr, link) = link::dial(server.addr()).await?;
+    let deployment = match client {
         GoChain::SingBox => {
             let socks = net::loopback(net::reserve_dual_port()?);
             let sing_box = UpstreamServer::sing_box_client(
@@ -919,8 +989,8 @@ async fn deploy_trojan_tls(client: GoChain) -> Result<Deployment> {
                 vec![json!({
                     "type": "trojan",
                     "tag": "trojan-out",
-                    "server": server.addr().ip().to_string(),
-                    "server_port": server.addr().port(),
+                    "server": server_addr.ip().to_string(),
+                    "server_port": server_addr.port(),
                     "password": TROJAN_PASSWORD,
                     "tls": {
                         "enabled": true,
@@ -932,7 +1002,7 @@ async fn deploy_trojan_tls(client: GoChain) -> Result<Deployment> {
             .await?;
             Deployment::new(net(socks), vec![], origins)
                 .keep(sing_box, true)?
-                .keep(server, false)
+                .keep(server, false)?
         }
         GoChain::Plugins => {
             let node = Node::new("client")
@@ -941,14 +1011,14 @@ async fn deploy_trojan_tls(client: GoChain) -> Result<Deployment> {
                 .outbound(tls_actor(Stage::Plugin(Fixture::TlsCabiGo))?)
                 .outbound(trojan_actor(
                     Stage::Plugin(Fixture::TrojanCabiGo),
-                    server.addr(),
-                )?)
-                .start()
-                .await?;
-            let net = net(node.socks_addr()?);
-            Deployment::new(net, vec![node], origins).keep(server, false)
+                    server_addr,
+                )?);
+            client_deployment(node, origins, net)
+                .await?
+                .keep(server, false)?
         }
-    }
+    };
+    Ok(deployment.hold(link))
 }
 
 /// `socks -> shadowsocks client -> sing-box shadowsocks server -> origin`,
@@ -964,19 +1034,20 @@ async fn deploy_calibration(leaf: bool) -> Result<Deployment> {
         SS_PASSWORD,
     )
     .await?;
-    if leaf {
+    // Where the internet would be, when the case simulates a link.
+    let (server_addr, link) = link::dial(server.addr()).await?;
+    let deployment = if leaf {
         let node = Node::new("client")
             .socks_inbound()?
             .outbound(cfg::shadowsocks(
                 "ss-out",
-                server.addr(),
+                server_addr,
                 SS_METHOD,
                 SS_PASSWORD,
-            ))
-            .start()
-            .await?;
-        let net = net(node.socks_addr()?);
-        Deployment::new(net, vec![node], origins).keep(server, false)
+            ));
+        client_deployment(node, origins, net)
+            .await?
+            .keep(server, false)?
     } else {
         let socks = net::loopback(net::reserve_dual_port()?);
         let sing_box = UpstreamServer::sing_box_client(
@@ -985,8 +1056,8 @@ async fn deploy_calibration(leaf: bool) -> Result<Deployment> {
             vec![json!({
                 "type": "shadowsocks",
                 "tag": "ss-out",
-                "server": server.addr().ip().to_string(),
-                "server_port": server.addr().port(),
+                "server": server_addr.ip().to_string(),
+                "server_port": server_addr.port(),
                 "method": SS_METHOD,
                 "password": SS_PASSWORD,
             })],
@@ -994,7 +1065,29 @@ async fn deploy_calibration(leaf: bool) -> Result<Deployment> {
         .await?;
         Deployment::new(net(socks), vec![], origins)
             .keep(sing_box, true)?
-            .keep(server, false)
+            .keep(server, false)?
+    };
+    Ok(deployment.hold(link))
+}
+
+/// Starts a topology's leaf client: in this process, or, in a realistic case,
+/// as the leaf binary, so that its processor time can be counted alone as
+/// sing-box's is.
+async fn client_deployment(
+    node: Node,
+    origins: Vec<Origin>,
+    net: impl FnOnce(SocketAddr) -> Net,
+) -> Result<Deployment> {
+    if link::current().is_some() {
+        let apart = CliNode::start("client", &node).await?;
+        Ok(Deployment::new(net(apart.socks_addr()), vec![], origins).keep_apart(apart))
+    } else {
+        let node = node.start().await?;
+        Ok(Deployment::new(
+            net(node.socks_addr()?),
+            vec![node],
+            origins,
+        ))
     }
 }
 

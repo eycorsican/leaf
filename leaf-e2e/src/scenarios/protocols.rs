@@ -425,6 +425,7 @@ fn deploy_relay(hops: &'static [&'static [Layer]]) -> DeploymentFuture {
             tcp_source: tcp_source.addr(),
             tcp_discard: tcp_discard.addr(),
             udp_origin: udp_origin.addr(),
+            tcp_serve: None,
         };
         // The client stops first, then the hops in the order they are reached.
         let mut all = vec![client];
@@ -543,6 +544,7 @@ async fn selects(
         tcp_source: tcp_source.addr(),
         tcp_discard: tcp_discard.addr(),
         udp_origin: udp_origin.addr(),
+        tcp_serve: None,
     };
     let deployment = Deployment::new(
         net,
@@ -640,6 +642,7 @@ fn deploy(layers: &'static [Layer]) -> DeploymentFuture {
             tcp_source: tcp_source.addr(),
             tcp_discard: tcp_discard.addr(),
             udp_origin: udp_origin.addr(),
+            tcp_serve: None,
         };
         // Client first: it has to stop before the server it talks to.
         Ok(Deployment::new(

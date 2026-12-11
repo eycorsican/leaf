@@ -82,6 +82,12 @@ pub struct Net {
     /// Reads without sending, the other half of the same idea.
     pub tcp_discard: SocketAddr,
     pub udp_origin: SocketAddr,
+    /// Answers each request with as many bytes as it asks for, on the same
+    /// connection for as long as the client keeps it; see [`Origin::tcp_serve`].
+    /// Only the topologies the realistic meters run on have one.
+    ///
+    /// [`Origin::tcp_serve`]: crate::servers::Origin::tcp_serve
+    pub tcp_serve: Option<SocketAddr>,
 }
 
 /// Everything a topology started, kept alive for the duration of a run.
@@ -135,6 +141,14 @@ impl Deployment {
         }
         self.processes.push(process);
         Ok(self)
+    }
+
+    /// Keeps a leaf node that runs as a process of its own, on the measured
+    /// path: a meter counting processor time counts its time.
+    pub fn keep_apart(mut self, node: crate::process::CliNode) -> Self {
+        self._on_path.push(meters::on_path(node.pid()));
+        self._held.push(Box::new(node));
+        self
     }
 
     pub fn net(&self) -> Net {

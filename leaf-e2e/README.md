@@ -309,6 +309,63 @@ sides halved while the ratio held. Each side is measured after a warm-up run
 that is thrown away, and the best of `LEAF_E2E_METER_REPS` runs is kept:
 scheduling noise only ever makes a run worse.
 
+### In use: `real/`
+
+`perf/` is the ceiling: over loopback nothing limits a transfer but processor
+time, so the proxy's cost is the whole of the result, at its largest. That is
+what finds regressions, and it is not what anyone using a proxy sees. Its
+`throughput` -- a bulk transfer in both directions on one connection at
+gigabytes a second -- is leaf's worst case and rarely happens at all.
+
+`real/<link>/<candidate>/<meter>` runs the candidates measured against the
+implementation they come from (`calibration/shadowsocks`, `trojan-tls`,
+`anytls`, `shadowtls`) behind a simulated link, `src/link.rs`, between the
+proxy client and its server, where the internet would be. A link has a rate
+each way, shared by every connection over it; a one-way delay; a queue in
+front of the rate, which a download fills; and a round trip before a new
+connection carries anything, for the TCP handshake. Three links:
+
+| link | down / up | round trip | queue |
+|---|---|---|---|
+| `broadband` | 300 / 30 Mbit/s | 20 ms | 30 ms |
+| `mobile` | 50 / 10 Mbit/s | 60 ms | 60 ms |
+| `overseas` | 100 / 20 Mbit/s | 180 ms | 50 ms |
+
+The meters, `src/real.rs`, against an origin that answers each request with as
+many bytes as it asks for, on a connection kept alive:
+
+* `first-byte`: a new connection's first answer, every round trip of the
+  proxy's handshake included; the median of five.
+* `page-load`: a 60 KB document, then forty resources, 2.4 MB in all, over six
+  connections, as a browser loads a page.
+* `download`: three seconds of the link's rate on one connection.
+* `download-cpu`: the processor time of the same, per byte. Once the link is
+  the limit this is where a proxy's cost shows: in battery and heat.
+* `video`: processor time per second while a video plays, a 1 MB segment a
+  second for ten seconds. A segment that takes longer than its second is a stall
+  and fails the measurement.
+* `interactive`: the slowest tenth of thirty small exchanges while another
+  connection downloads.
+
+Transfer meters come out close to 1.0 behind a link unless something is badly
+wrong, and that is the honest answer to "is it slower in use". The processor
+meters keep a difference visible. They count the proxy client's process and
+nothing else: in these cases leaf runs as its binary, as sing-box runs as
+itself, so the harness, the origin and the link, which share the case's
+process, are left out on both sides.
+
+`download` is timed from the request on a new connection, as someone clicking
+a link waits. The other meters start once a first exchange is over. A proxy may
+answer the SOCKS request at once and connect afterwards, as leaf does, or
+connect first, as sing-box does; timing from the SOCKS reply would charge the
+handshake to leaf alone, and did, by 0.36 s on `overseas`, before this was
+fixed.
+
+These run in real time, seconds a measurement, so they are soak cases, and
+release-only like the perf cases they share topologies with. Report the two
+together: `real/` for what someone using leaf would see, `perf/` for the
+ceiling and for regressions.
+
 ## Load
 
 `stress/` runs sustained load over the same topologies: sixty-four connections

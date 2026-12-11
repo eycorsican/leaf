@@ -69,6 +69,10 @@ impl CliNode {
         self.socks
     }
 
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
     /// Asks the process to shut down the way an operator would, and requires it
     /// to actually go.
     pub async fn interrupt_and_wait(mut self, within: Duration) -> Result<()> {

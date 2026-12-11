@@ -539,7 +539,7 @@ impl Drop for OnPath {
 /// One that cannot be read is an error rather than a zero: a zero would make
 /// that side look cheaper than it is.
 #[cfg(unix)]
-fn path_cpu_seconds() -> Result<f64> {
+pub(crate) fn path_cpu_seconds() -> Result<f64> {
     let pids = ON_PATH.lock().unwrap().clone();
     let mut total = cpu_seconds();
     for pid in pids {
@@ -547,6 +547,26 @@ fn path_cpu_seconds() -> Result<f64> {
             .with_context(|| format!("reading the processor time of process {}", pid))?;
     }
     Ok(total)
+}
+
+/// The processor time of the processes on the path only, without this one.
+///
+/// What the realistic meters count: there the proxy client runs apart on both
+/// sides -- sing-box as itself, leaf as its binary -- and this process holds
+/// the harness, the origins and the simulated link, which are no part of
+/// either.
+#[cfg(unix)]
+pub(crate) fn apart_cpu_seconds() -> Result<f64> {
+    let pids = ON_PATH.lock().unwrap().clone();
+    anyhow::ensure!(
+        !pids.is_empty(),
+        "nothing on the measured path runs as a process of its own"
+    );
+    pids.into_iter().try_fold(0.0, |total, pid| {
+        Ok(total
+            + process_cpu_seconds(pid)
+                .with_context(|| format!("reading the processor time of process {}", pid))?)
+    })
 }
 
 /// User plus system time another process has used.
