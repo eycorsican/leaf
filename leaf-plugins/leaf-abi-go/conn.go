@@ -92,6 +92,15 @@ type ConnEngine struct {
 	// that ran out, or that one filled the buffer it was given.
 	inlineReading bool
 	mayRead       bool
+
+	// writerWaits is set while the write loop waits for input or a close, and
+	// readersWaiting counts the goroutines waiting in memConn.Read for network
+	// input. A push wakes only a goroutine that waits for what it brought:
+	// waking one that does not -- the write loop on every push of network
+	// input, say -- costs a thread switch in the Go runtime and finds nothing
+	// to do.
+	writerWaits    bool
+	readersWaiting int
 }
 
 // Handshaker is implemented by conns that have a handshake to finish before
@@ -499,14 +508,14 @@ func (e *ConnEngine) Push(side Side, input []byte) (int, error) {
 		}
 		if n > 0 {
 			_, _ = e.appIn.Write(input[:n])
-			e.signalLocked()
+			e.wakeWriterLocked()
 		}
 		return n, nil
 	case SideNet:
 		if len(input) > 0 {
 			_, _ = e.netIn.Write(input)
 			e.mayRead = true
-			e.signalLocked()
+			e.wakeReadersLocked()
 		}
 		return len(input), nil
 	default:
@@ -548,7 +557,7 @@ func (e *ConnEngine) writeInlineLocked(input []byte) {
 	}
 	if n < len(input) {
 		_, _ = e.appIn.Write(input[n:])
-		e.signalLocked()
+		e.wakeWriterLocked()
 	}
 }
 
@@ -693,10 +702,7 @@ func (e *ConnEngine) SuggestOutputBatch(Side) int { return e.batchHint }
 // directions on every wake, so one is enough for whichever is waiting.
 func (e *ConnEngine) notifyLocked() {
 	e.cond.Broadcast()
-	if !e.wakePending {
-		e.wakePending = true
-		e.host.Wake()
-	}
+	e.wakeHostLocked()
 }
 
 // signalLocked wakes the engine's goroutines only. For changes the host made
@@ -704,6 +710,30 @@ func (e *ConnEngine) notifyLocked() {
 // again before it waits, so waking it would only schedule it once more.
 func (e *ConnEngine) signalLocked() {
 	e.cond.Broadcast()
+}
+
+// wakeWriterLocked wakes the write loop for input the host queued.
+func (e *ConnEngine) wakeWriterLocked() {
+	if e.writerWaits {
+		e.cond.Broadcast()
+	}
+}
+
+// wakeReadersLocked wakes a goroutine waiting in memConn.Read for the network
+// input the host pushed.
+func (e *ConnEngine) wakeReadersLocked() {
+	if e.readersWaiting > 0 {
+		e.cond.Broadcast()
+	}
+}
+
+// wakeHostLocked wakes the host only, for a change no goroutine of the engine
+// waits for: output, or room for input.
+func (e *ConnEngine) wakeHostLocked() {
+	if !e.wakePending {
+		e.wakePending = true
+		e.host.Wake()
+	}
 }
 
 func (e *ConnEngine) setFatalLocked(err error) {
@@ -797,7 +827,9 @@ func (e *ConnEngine) writeLoop() {
 	for {
 		e.mu.Lock()
 		for e.appIn.Len() == 0 && !e.closedAppIn && !e.streamOver && e.fatal == nil && !e.transportClosed {
+			e.writerWaits = true
 			e.cond.Wait()
+			e.writerWaits = false
 		}
 		if e.fatal != nil || e.transportClosed {
 			e.mu.Unlock()
@@ -844,7 +876,7 @@ func (e *ConnEngine) writeLoop() {
 		e.writing = true
 		// Taking the input is what makes room, so the host has to be told even
 		// though nothing was produced yet.
-		e.notifyLocked()
+		e.wakeHostLocked()
 		e.mu.Unlock()
 
 		n, err := e.outer.Write(data)
@@ -878,7 +910,7 @@ func (e *ConnEngine) readLoop() {
 			if inline {
 				e.startInlineReadingLocked()
 			}
-			e.notifyLocked()
+			e.wakeHostLocked()
 			e.mu.Unlock()
 			if inline {
 				return
@@ -939,7 +971,9 @@ func (c *memConn) Read(p []byte) (int, error) {
 		if e.inlineReading {
 			return 0, os.ErrDeadlineExceeded
 		}
+		e.readersWaiting++
 		e.cond.Wait()
+		e.readersWaiting--
 	}
 	if e.netIn.Len() > 0 {
 		n, err := e.netIn.Read(p)
@@ -947,7 +981,7 @@ func (c *memConn) Read(p []byte) (int, error) {
 		// though nothing was produced yet.
 		if e.netInAwaited && (e.closedNetIn || e.netIn.Len() < e.maxNetIn) {
 			e.netInAwaited = false
-			e.notifyLocked()
+			e.wakeHostLocked()
 		}
 		return n, err
 	}
@@ -966,7 +1000,7 @@ func (c *memConn) Write(p []byte) (int, error) {
 	// before it next waits -- this, and anything the read side adds
 	// meanwhile. Nothing in the engine waits for netOut to grow.
 	if !e.inlineWrite {
-		e.notifyLocked()
+		e.wakeHostLocked()
 	}
 	return n, err
 }
