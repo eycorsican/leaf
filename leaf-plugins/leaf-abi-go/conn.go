@@ -101,6 +101,11 @@ type ConnEngine struct {
 	// to do.
 	writerWaits    bool
 	readersWaiting int
+
+	// activity counts the host's calls that moved data, and trimmedAt is its
+	// value when the trimmer last looked; see trimIdle.
+	activity  uint64
+	trimmedAt uint64
 }
 
 // Handshaker is implemented by conns that have a handshake to finish before
@@ -315,6 +320,7 @@ func NewConnEngine(cfg ConnEngineConfig) (*ConnEngine, error) {
 	}
 	e.outer = outer
 	e.start()
+	trackEngine(e)
 	return e, nil
 }
 
@@ -485,6 +491,7 @@ func (e *ConnEngine) PollState() StateFlags {
 func (e *ConnEngine) Push(side Side, input []byte) (int, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.activity++
 
 	switch side {
 	case SideApp:
@@ -621,6 +628,7 @@ func (e *ConnEngine) readOuterLocked(p []byte) (int, error) {
 func (e *ConnEngine) Pull(side Side, output []byte) (int, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.activity++
 
 	if side == SideApp && e.inlineReading {
 		if n := e.readInlineLocked(output); n > 0 || e.fatal == nil {
@@ -663,6 +671,7 @@ func (e *ConnEngine) Close(flags CloseFlags) error {
 }
 
 func (e *ConnEngine) Destroy() {
+	untrackEngine(e)
 	e.mu.Lock()
 	e.destroyed = true
 	e.transportClosed = true
@@ -995,14 +1004,14 @@ func (c *memConn) Write(p []byte) (int, error) {
 	if e.transportClosed {
 		return 0, io.ErrClosedPipe
 	}
-	n, err := e.netOut.Write(p)
+	_, _ = e.netOut.Write(p)
 	// During an inline write the host is in Push, and takes network output
 	// before it next waits -- this, and anything the read side adds
 	// meanwhile. Nothing in the engine waits for netOut to grow.
 	if !e.inlineWrite {
 		e.wakeHostLocked()
 	}
-	return n, err
+	return len(p), nil
 }
 
 func (c *memConn) Close() error {

@@ -12,7 +12,8 @@ type chunkQueue struct {
 	off    int
 	size   int
 	// spare is a buffer that has been emptied. One is enough while the reader
-	// keeps up, and more would be memory a quiet connection sits on.
+	// keeps up, and more would be memory a quiet connection sits on; Trim lets
+	// it go once the connection is quiet.
 	spare []byte
 }
 
@@ -62,6 +63,12 @@ func (q *chunkQueue) Read(p []byte) (int, error) {
 	}
 	return total, nil
 }
+
+// Trim lets go of the spare buffer, for when the connection is quiet.
+func (q *chunkQueue) Trim() { q.spare = nil }
+
+// SpareSize is how much memory the spare buffer holds.
+func (q *chunkQueue) SpareSize() int { return cap(q.spare) }
 
 // Reset drops what is queued.
 func (q *chunkQueue) Reset() { *q = chunkQueue{spare: q.spare} }

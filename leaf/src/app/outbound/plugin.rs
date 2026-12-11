@@ -449,7 +449,8 @@ struct EngineStream {
     read_decoded: BytesMut,
     /// Encoded bytes waiting to be written to the socket.
     write_pending: BytesMut,
-    /// Reused so that reading from the socket does not allocate per poll.
+    /// What a read from the socket goes into. Kept while reads find data, and
+    /// given back when one has to wait.
     net_scratch: Vec<u8>,
     app_close_sent: bool,
     net_close_sent: bool,
@@ -878,7 +879,7 @@ impl EngineStream {
             read_encoded: BytesMut::new(),
             read_decoded: BytesMut::new(),
             write_pending: BytesMut::new(),
-            net_scratch: vec![0u8; NET_READ_CHUNK],
+            net_scratch: Vec::new(),
             app_close_sent: false,
             net_close_sent: false,
             app_close_waiting: false,
@@ -1123,6 +1124,7 @@ impl EngineStream {
                 }
                 Poll::Ready(Ok(written)) => {
                     let _ = self.write_pending.split_to(written);
+                    release_if_empty(&mut self.write_pending);
                     moved = true;
                 }
             }
@@ -1188,6 +1190,7 @@ impl EngineStream {
         self.read_encoded = encoded;
         let consumed = consumed?;
         let _ = self.read_encoded.split_to(consumed);
+        release_if_empty(&mut self.read_encoded);
         Ok(consumed)
     }
 
@@ -1201,9 +1204,25 @@ impl EngineStream {
                 net_scratch,
                 ..
             } = self;
-            let mut scratch = ReadBuf::new(net_scratch.as_mut_slice());
-            std::task::ready!(Pin::new(stream).poll_read(cx, &mut scratch))?;
-            scratch.filled().len()
+            // Taken for the read and given back when there is nothing to
+            // read, so that an idle connection holds none; not zeroed, since
+            // the read fills what it reports.
+            net_scratch.clear();
+            net_scratch.reserve_exact(NET_READ_CHUNK);
+            let mut scratch =
+                ReadBuf::uninit(&mut net_scratch.spare_capacity_mut()[..NET_READ_CHUNK]);
+            match Pin::new(stream).poll_read(cx, &mut scratch) {
+                Poll::Ready(result) => result?,
+                Poll::Pending => {
+                    *net_scratch = Vec::new();
+                    return Poll::Pending;
+                }
+            }
+            let filled = scratch.filled().len();
+            // Safety: the read initialized the first `filled` bytes of the
+            // spare capacity, which is what `filled` covers.
+            unsafe { net_scratch.set_len(filled) };
+            filled
         };
         if filled > 0 {
             let scratch = std::mem::take(&mut self.net_scratch);
@@ -1385,6 +1404,14 @@ impl EngineStream {
 /// Appends `more` to `buf`, by taking it over when `buf` is empty -- the
 /// usual case, since both buffers are drained before the engine is asked for
 /// more -- rather than by copying it.
+/// Lets go of an emptied buffer's memory, which `split_to` would keep: an idle
+/// connection should hold none.
+fn release_if_empty(buf: &mut BytesMut) {
+    if buf.is_empty() && buf.capacity() > 0 {
+        *buf = BytesMut::new();
+    }
+}
+
 fn append_or_take(buf: &mut BytesMut, more: BytesMut) {
     if buf.is_empty() {
         *buf = more;
@@ -1467,6 +1494,7 @@ impl AsyncRead for EngineStream {
             if !self.read_decoded.is_empty() {
                 let to_copy = self.read_decoded.len().min(buf.remaining());
                 buf.put_slice(&self.read_decoded.split_to(to_copy));
+                release_if_empty(&mut self.read_decoded);
                 // Room for more decoded output, which a full buffer may have
                 // been holding up.
                 self.read_side_moved();

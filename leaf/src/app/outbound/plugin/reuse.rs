@@ -356,7 +356,7 @@ impl EngineStream {
         self.app_close_waiting = false;
         self.app_close_deadline = None;
         self.read_decoded.clear();
-        self.net_scratch = vec![0u8; NET_READ_CHUNK];
+        self.net_scratch = Vec::new();
         // Says whether the engine failed at once, and replaces the flags the
         // last stream left behind.
         let flags = self.call_poll_state()?;
