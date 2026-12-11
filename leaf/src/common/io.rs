@@ -10,6 +10,13 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 /// How much a direction carries before its buffer grows.
 const GROW_AFTER: u64 = 512 * 1024;
 
+/// One direction of a relay.
+///
+/// The buffer is there only while the direction has something to move. A
+/// read that finds nothing gives it back, and the next read takes a new one:
+/// an idle connection, which is most of them, holds no buffer at all, as with
+/// a relay that borrows its buffers from a pool. Taking one is an allocation
+/// the allocator serves from what the last one gave back, and is not zeroed.
 #[derive(Debug)]
 pub struct CopyBuffer {
     read_done: bool,
@@ -17,38 +24,37 @@ pub struct CopyBuffer {
     pos: usize,
     cap: usize,
     amt: u64,
-    buf: Box<[u8]>,
-    /// What `buf` grows to on a bulk transfer, if it is larger.
+    /// Empty, with no capacity, while the direction is idle. Its length is
+    /// what the last read filled.
+    buf: Vec<u8>,
+    /// The size of the buffer a read takes.
+    size: usize,
+    /// What the buffer grows to on a bulk transfer, if it is larger.
     grow_to: usize,
 }
 
 impl CopyBuffer {
     pub fn new() -> Self {
+        Self::with_size(2 * 1024)
+    }
+
+    /// Takes no memory until there is something to read; see [`CopyBuffer`].
+    /// A buffer that cannot be had then fails the read.
+    pub fn new_with_capacity(size: usize) -> Result<Self, std::io::Error> {
+        Ok(Self::with_size(size))
+    }
+
+    fn with_size(size: usize) -> Self {
         Self {
             read_done: false,
             need_flush: false,
             pos: 0,
             cap: 0,
             amt: 0,
-            buf: vec![0; 2 * 1024].into_boxed_slice(),
+            buf: Vec::new(),
+            size: size.max(1),
             grow_to: 0,
         }
-    }
-
-    pub fn new_with_capacity(size: usize) -> Result<Self, std::io::Error> {
-        let mut buf = Vec::new();
-        buf.try_reserve(size)
-            .map_err(|e| std::io::Error::other(format!("new buffer failed: {}", e)))?;
-        buf.resize(size, 0);
-        Ok(Self {
-            read_done: false,
-            need_flush: false,
-            pos: 0,
-            cap: 0,
-            amt: 0,
-            buf: buf.into_boxed_slice(),
-            grow_to: 0,
-        })
     }
 
     /// Lets the buffer grow to `size` once enough was transferred to call it a
@@ -59,19 +65,44 @@ impl CopyBuffer {
         self
     }
 
+    /// The size a buffer taken now has.
+    fn due_size(&self) -> usize {
+        if self.grow_to > self.size && self.amt >= GROW_AFTER {
+            self.grow_to
+        } else {
+            self.size
+        }
+    }
+
     /// Only for when the buffer is empty: its content is not kept.
-    fn grow_if_due(&mut self) {
-        if self.buf.len() >= self.grow_to || self.amt < GROW_AFTER {
-            return;
+    fn take_buffer(&mut self) -> io::Result<()> {
+        let due = self.due_size();
+        if self.buf.capacity() >= due {
+            return Ok(());
         }
         let mut buf = Vec::new();
-        if buf.try_reserve_exact(self.grow_to).is_ok() {
-            buf.resize(self.grow_to, 0);
-            self.buf = buf.into_boxed_slice();
-        } else {
-            // Short of memory. The buffer there is does the job.
+        if buf.try_reserve_exact(due).is_err() {
+            if due == self.size {
+                return Err(io::Error::new(
+                    io::ErrorKind::OutOfMemory,
+                    format!("no memory for a {} byte relay buffer", due),
+                ));
+            }
+            // Short of memory for a larger one. The size it started with does
+            // the job.
             self.grow_to = 0;
+            return self.take_buffer();
         }
+        self.buf = buf;
+        Ok(())
+    }
+
+    /// Gives the buffer back while there is nothing in it.
+    fn release_buffer(&mut self) {
+        debug_assert_eq!(self.pos, self.cap);
+        self.buf = Vec::new();
+        self.pos = 0;
+        self.cap = 0;
     }
 
     pub fn amount_transferred(&self) -> u64 {
@@ -92,14 +123,15 @@ impl CopyBuffer {
             // If our buffer is empty, then we need to read some data to
             // continue.
             if self.pos == self.cap && !self.read_done {
-                self.grow_if_due();
-                let me = &mut *self;
-                let mut buf = ReadBuf::new(&mut me.buf);
+                self.take_buffer()?;
+                self.buf.clear();
+                let mut buf = ReadBuf::uninit(self.buf.spare_capacity_mut());
 
                 match reader.as_mut().poll_read(cx, &mut buf) {
                     Poll::Ready(Ok(_)) => (),
                     Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
                     Poll::Pending => {
+                        self.release_buffer();
                         // Try flushing when the reader has no progress to avoid deadlock
                         // when the reader depends on buffered writer.
                         if self.need_flush {
@@ -112,8 +144,12 @@ impl CopyBuffer {
                 }
 
                 let n = buf.filled().len();
+                // Safety: the reader initialized the first `n` bytes of the
+                // spare capacity, which is what `filled` covers.
+                unsafe { self.buf.set_len(n) };
                 if n == 0 {
                     self.read_done = true;
+                    self.release_buffer();
                 } else {
                     self.pos = 0;
                     self.cap = n;
@@ -384,5 +420,35 @@ mod tests {
         // Not above what it starts with: never smaller than that.
         let sizes = copy(buffer().grow_to(16 * KIB), 2048 * KIB).await;
         assert!(sizes.iter().all(|n| *n == 32 * KIB));
+    }
+
+    #[tokio::test]
+    async fn an_idle_direction_holds_no_buffer() {
+        let (mut near, far) = tokio::io::duplex(64);
+        let (mut far_read, _far_write) = tokio::io::split(far);
+        let mut sink = Vec::new();
+        let mut buffer = CopyBuffer::new_with_capacity(32 * 1024).unwrap();
+        assert_eq!(buffer.buf.capacity(), 0);
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        // Nothing to read: nothing held.
+        let polled = buffer.poll_copy(&mut cx, Pin::new(&mut far_read), Pin::new(&mut sink));
+        assert!(polled.is_pending());
+        assert_eq!(buffer.buf.capacity(), 0);
+
+        // Something to read: taken, moved, and given back once there is no more.
+        tokio::io::AsyncWriteExt::write_all(&mut near, b"hello")
+            .await
+            .unwrap();
+        let polled = buffer.poll_copy(&mut cx, Pin::new(&mut far_read), Pin::new(&mut sink));
+        assert!(polled.is_pending());
+        assert_eq!(buffer.buf.capacity(), 0);
+        assert_eq!(buffer.amount_transferred(), 5);
+        assert_eq!(sink, b"hello");
+
+        drop(near);
+        let polled = buffer.poll_copy(&mut cx, Pin::new(&mut far_read), Pin::new(&mut sink));
+        assert!(matches!(polled, Poll::Ready(Ok(5))));
     }
 }

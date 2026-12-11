@@ -19,6 +19,10 @@ use super::crypto::{hkdf_sha1, kdf, ShadowsocksNonceSequence};
 /// The most plaintext a chunk may carry, from the shadowsocks specification.
 const MAX_CHUNK: usize = 0x3fff;
 
+/// A write buffer up to this size is kept for the next write; a larger one,
+/// which a bulk transfer leaves, is given back.
+const KEPT_WRITE_BUFFER: usize = 4 * 1024;
+
 /// How much ciphertext to read at a time: two full chunks, or one on iOS, where
 /// every connection's buffers count against a network extension's memory limit.
 /// Grown for a peer that sends larger chunks than it should.
@@ -96,7 +100,10 @@ pub struct ShadowedStream<T> {
     enc: Option<AeadEncryptor<ShadowsocksNonceSequence>>,
     dec: Option<AeadDecryptor<ShadowsocksNonceSequence>>,
 
-    /// `read_buf[read_start..read_end]` is what was received and not used yet.
+    /// `read_buf[read_start..read_end]` is what was received and not used yet;
+    /// `read_end` is the buffer's length, and its capacity is the room to read
+    /// into. It is given back whenever it is empty and the next read has to
+    /// wait, so that an idle connection holds none.
     read_buf: Vec<u8>,
     read_start: usize,
     read_end: usize,
@@ -105,7 +112,8 @@ pub struct ShadowedStream<T> {
     read_state: ReadState,
 
     /// `write_buf[write_pos..]` is sealed and not sent yet, and stands for
-    /// `write_consumed` bytes of the caller's.
+    /// `write_consumed` bytes of the caller's. Given back once sent, unless it
+    /// is small.
     write_buf: Vec<u8>,
     write_pos: usize,
     write_consumed: usize,
@@ -226,17 +234,25 @@ impl<T> ShadowedStream<T> {
     fn make_room(&mut self) {
         let size = self.needed().max(READ_BUFFER);
         if self.read_start == self.read_end {
-            self.read_start = 0;
-            self.read_end = 0;
+            self.read_buf.clear();
         } else if self.read_start > 0 {
             // The beginning of a chunk. Moved to the front, so that the read
             // can be a long one.
             self.read_buf.copy_within(self.read_start..self.read_end, 0);
-            self.read_end -= self.read_start;
-            self.read_start = 0;
+            self.read_buf.truncate(self.read_end - self.read_start);
         }
-        if self.read_buf.len() < size {
-            self.read_buf.resize(size, 0);
+        self.read_start = 0;
+        self.read_end = self.read_buf.len();
+        // Not zeroed: a read fills what it reports.
+        self.read_buf.reserve_exact(size - self.read_end);
+    }
+
+    /// Gives the read buffer back if nothing in it is left to use.
+    fn release_read_buffer(&mut self) {
+        if self.read_start == self.read_end {
+            self.read_buf = Vec::new();
+            self.read_start = 0;
+            self.read_end = 0;
         }
     }
 
@@ -325,9 +341,18 @@ where
             }
 
             me.make_room();
-            let mut received = ReadBuf::new(&mut me.read_buf[me.read_end..]);
-            ready!(Pin::new(&mut me.inner).poll_read(cx, &mut received))?;
+            let mut received = ReadBuf::uninit(me.read_buf.spare_capacity_mut());
+            if Pin::new(&mut me.inner)
+                .poll_read(cx, &mut received)?
+                .is_pending()
+            {
+                me.release_read_buffer();
+                return Poll::Pending;
+            }
             let n = received.filled().len();
+            // Safety: the reader initialized the first `n` bytes of the spare
+            // capacity, which is what `filled` covers.
+            unsafe { me.read_buf.set_len(me.read_end + n) };
             if n == 0 {
                 // Between chunks is where a stream ends.
                 return Poll::Ready(match me.read_state {
@@ -365,6 +390,10 @@ where
                 return Poll::Ready(Err(early_eof()));
             }
             me.write_pos += n;
+        }
+        if me.write_buf.capacity() > KEPT_WRITE_BUFFER {
+            me.write_buf = Vec::new();
+            me.write_pos = 0;
         }
         Poll::Ready(Ok(me.write_consumed))
     }
@@ -703,5 +732,32 @@ mod tests {
                 .await;
             assert_eq!(result.is_ok(), ok, "cut at {}", cut);
         }
+    }
+
+    #[tokio::test]
+    async fn an_idle_stream_holds_no_buffers() {
+        let (mut near, far) = tokio::io::duplex(256 * 1024);
+        let mut input = stream(far, "aes-128-gcm");
+        near.write_all(&sealed("aes-128-gcm", &[b"hello"]).await)
+            .await
+            .unwrap();
+        let mut got = [0u8; 5];
+        input.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"hello");
+
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let mut more = [0u8; 16];
+        let mut more = ReadBuf::new(&mut more);
+        assert!(Pin::new(&mut input)
+            .poll_read(&mut cx, &mut more)
+            .is_pending());
+        assert_eq!(input.read_buf.capacity(), 0);
+
+        // A bulk write's buffer goes back once it is sent; a small one stays.
+        input.write_all(&pattern(60 * 1024)).await.unwrap();
+        assert_eq!(input.write_buf.capacity(), 0);
+        input.write_all(b"small").await.unwrap();
+        assert!(input.write_buf.capacity() <= KEPT_WRITE_BUFFER);
     }
 }

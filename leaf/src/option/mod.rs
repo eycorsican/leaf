@@ -65,10 +65,10 @@ lazy_static! {
         get_env_var_or("DNS_CACHE_SIZE", 64)
     };
 
-    /// Relay buffer for each direction of a TCP connection, in KiB. Smaller
-    /// on iOS, where a network extension has a hard memory limit and each
-    /// connection holds two of these: about 3.4 MiB at the connection limits
-    /// above.
+    /// Relay buffer for each direction of a TCP connection, in KiB, held only
+    /// while the direction has data to move. Smaller on iOS, where a network
+    /// extension has a hard memory limit and each busy connection holds two of
+    /// these: about 3.4 MiB at the connection limits above.
     pub static ref LINK_BUFFER_SIZE: usize = {
         get_env_var_or("LINK_BUFFER_SIZE", 16)
     };
