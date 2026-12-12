@@ -165,6 +165,7 @@ output.
 | -- | `LEAF_E2E_PROFILE_DIR` | The `target/<profile>` directory cargo built into. The harness derives this from its own path; set it for a layout the derivation does not recognise, which is what the error says when it cannot |
 | -- | `LEAF_E2E_STRESS_SCALE` | Multiplies every load's concurrency and duration (default 1). CI runs the lane at a quarter; a soak run raises it |
 | -- | `LEAF_E2E_METER_REPS` | How many times each side of a meter is measured (default 3). More of them buys a steadier ratio on a noisy machine |
+| -- | `LEAF_E2E_PLUGIN_FIRST` | `1` measures a differential case's plugin side before its native one. Each case measures one side after the other, so the second always runs on a machine that has been busy for longer; run the set once each way and pool the samples to take that out |
 
 Everything else is passed through to the test reporter, so `--exact`,
 `--test-threads`, `--nocapture` and friends work as usual.

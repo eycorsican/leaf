@@ -257,6 +257,18 @@ fn repetitions() -> usize {
         .unwrap_or(DEFAULT_REPETITIONS)
 }
 
+/// Measures the plugin side before the native one when set to `1`.
+///
+/// A case measures one side and then the other, so whichever goes second
+/// always runs on a machine that has been busy for longer. A report that
+/// wants that out of its numbers runs the set once each way and pools the
+/// samples.
+pub const ENV_PLUGIN_FIRST: &str = "LEAF_E2E_PLUGIN_FIRST";
+
+fn plugin_first() -> bool {
+    std::env::var(ENV_PLUGIN_FIRST).is_ok_and(|value| value == "1")
+}
+
 /// Every measurement one side produced.
 struct Series {
     unit: &'static str,
@@ -304,12 +316,23 @@ impl Series {
 /// directory. The ratio is what fails a build; the absolute numbers are what
 /// tells anyone looking whether both sides halved while the ratio held.
 pub async fn compare_cost(oracle: &Topology, candidate: &Topology, meter: Meter) -> Result<()> {
-    let native = measure(oracle, meter)
-        .await
-        .context("measuring the native topology")?;
-    let plugged = measure(candidate, meter)
-        .await
-        .context("measuring the plugin topology")?;
+    let measure_native = || async {
+        measure(oracle, meter)
+            .await
+            .context("measuring the native topology")
+    };
+    let measure_plugin = || async {
+        measure(candidate, meter)
+            .await
+            .context("measuring the plugin topology")
+    };
+    let (native, plugged) = if plugin_first() {
+        let plugged = measure_plugin().await?;
+        (measure_native().await?, plugged)
+    } else {
+        let native = measure_native().await?;
+        (native, measure_plugin().await?)
+    };
 
     let ratio = plugged.best / native.best;
     let (within, described) = match meter.budget {
@@ -338,6 +361,7 @@ pub async fn compare_cost(oracle: &Topology, candidate: &Topology, meter: Meter)
             "meter": meter.name,
             "unit": native.unit,
             "repetitions": repetitions(),
+            "plugin_first": plugin_first(),
             "native": native.as_json(),
             "plugin": plugged.as_json(),
             "ratio": ratio,
