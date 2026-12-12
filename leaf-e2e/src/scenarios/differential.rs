@@ -485,8 +485,8 @@ pub fn scenarios() -> Vec<Scenario> {
 const REALISTIC: &[&str] = &[CALIBRATION, TROJAN_TLS, "anytls", "shadowtls"];
 
 /// `real/<link>/<candidate>/<meter>`: the topologies of [`REALISTIC`] behind
-/// each simulated link, with the meters of [`crate::real`]; the idle ones
-/// behind the first link only.
+/// each simulated link, with the meters of [`crate::real`]; those about many
+/// connections behind the first link only.
 ///
 /// They run in real time -- seconds a measurement -- and against another
 /// project's release build, so they are soak cases, and skipped in a debug
@@ -504,7 +504,7 @@ fn realistic_scenarios() -> Vec<Scenario> {
         for (index, &profile) in link::PROFILES.iter().enumerate() {
             let mut meters = real::all();
             if index == 0 {
-                meters.extend(real::idle());
+                meters.extend(real::many());
             }
             for meter in meters {
                 let group = candidate.group;

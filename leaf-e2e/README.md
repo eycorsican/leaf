@@ -353,10 +353,17 @@ many bytes as it asks for, on a connection kept alive:
 * `connection-memory`: what each of those connections adds to the client as it
   was when it started, before its first connection.
 
-The memory meters do not depend on the link and run behind `broadband` only.
-They open their thousand connections once, in the warm-up, and hold them for
-the rest: opening and closing a thousand connections a repetition leaves every
-hop's sockets in TIME_WAIT, thirty seconds on a Mac, and ran the machine out of
+* `many-downloads`: two hundred connections downloading 256 KiB each at once,
+  as the rate they make together.
+* `many-downloads-cpu`: the processor time of the same, per byte.
+* `many-latency`: two hundred connections each making a 64-byte exchange every
+  100 ms for five seconds, spread evenly over the period; the 99th percentile.
+
+The meters about many connections run behind `broadband` only: the memory
+meters do not depend on the link, and the busy ones only need it to be shared.
+They open their connections once, in the warm-up, and use them for the rest:
+opening and closing a thousand connections a repetition leaves every hop's
+sockets in TIME_WAIT, thirty seconds on a Mac, and ran the machine out of
 ephemeral ports by the second side.
 
 Transfer meters come out close to 1.0 behind a link unless something is badly

@@ -22,10 +22,14 @@
 //!   connections, which is what a phone's limit on a network extension is
 //!   held against;
 //! * `connection-memory`: what each of those connections adds to the client
-//!   as it was when it started.
+//!   as it was when it started;
+//! * `many-downloads`: two hundred connections downloading at once, as the
+//!   rate they make together;
+//! * `many-downloads-cpu`: the processor time that took, per byte;
+//! * `many-latency`: two hundred connections each making a small exchange ten
+//!   times a second, the slowest hundredth of them.
 //!
-//! The memory meters do not depend on the link, so they run behind one only;
-//! see [`idle`].
+//! The meters about many connections run behind one link only; see [`many`].
 //!
 //! On a link the transfer meters come out close to 1.0 for anything that is
 //! not badly broken, which is the honest answer to "is it slower in use". The
@@ -82,6 +86,25 @@ pub const INTERACTIVE: Meter = Meter {
     budget: Budget::AtMost(3.0),
 };
 
+pub const MANY_DOWNLOADS: Meter = Meter {
+    name: "many-downloads",
+    run: |net| Box::pin(many_downloads(net)) as MeasurementFuture,
+    budget: Budget::AtLeast(0.5),
+};
+
+#[cfg(unix)]
+pub const MANY_DOWNLOADS_CPU: Meter = Meter {
+    name: "many-downloads-cpu",
+    run: |net| Box::pin(many_downloads_cpu(net)) as MeasurementFuture,
+    budget: Budget::AtLeast(0.2),
+};
+
+pub const MANY_LATENCY: Meter = Meter {
+    name: "many-latency",
+    run: |net| Box::pin(many_latency(net)) as MeasurementFuture,
+    budget: Budget::AtMost(3.0),
+};
+
 pub const IDLE_MEMORY: Meter = Meter {
     name: "idle-memory",
     run: |net| Box::pin(idle_memory(net)) as MeasurementFuture,
@@ -102,10 +125,14 @@ pub fn all() -> Vec<Meter> {
     meters
 }
 
-/// The meters about connections that carry nothing, which the link makes no
-/// difference to: they run behind the first one only.
-pub fn idle() -> Vec<Meter> {
-    vec![IDLE_MEMORY, CONNECTION_MEMORY]
+/// The meters about many connections at once: idle ones, which the link makes
+/// no difference to, and busy ones, which share it. They run behind the first
+/// link only.
+pub fn many() -> Vec<Meter> {
+    let mut meters = vec![IDLE_MEMORY, CONNECTION_MEMORY, MANY_DOWNLOADS, MANY_LATENCY];
+    #[cfg(unix)]
+    meters.push(MANY_DOWNLOADS_CPU);
+    meters
 }
 
 /// The link the case is running behind. The meters size their transfers by
@@ -354,45 +381,45 @@ async fn interactive(net: Net) -> Result<Measurement> {
 /// How many idle connections the memory meters hold.
 const IDLE_CONNECTIONS: usize = 1000;
 
-/// How many of them are being opened at once: enough to open a thousand
+/// How many connections are being opened at once: enough to open a thousand
 /// quickly, few enough for any listener's backlog.
 const OPENING_AT_ONCE: usize = 64;
 
-/// The idle connections, held for the deployment whose proxy they go through.
+/// Connections held for the deployment whose proxy they go through.
 ///
-/// They are opened once, by the first repetition, and every one after reads
-/// the memory again. Opening and closing a thousand connections a repetition
-/// would leave each hop's sockets waiting out TIME_WAIT -- thirty seconds on a
-/// Mac -- and run the machine out of ephemeral ports by the second side.
+/// A meter that needs many connections opens them in its first repetition and
+/// every one after uses them again. Opening and closing hundreds of
+/// connections a repetition would leave each hop's sockets waiting out
+/// TIME_WAIT -- thirty seconds on a Mac -- and run the machine out of
+/// ephemeral ports by the second side.
 static HELD: tokio::sync::Mutex<Option<(std::net::SocketAddr, Vec<TcpStream>)>> =
     tokio::sync::Mutex::const_new(None);
 
-/// Makes sure [`IDLE_CONNECTIONS`] connections are held through the proxy
-/// `net` goes through, then gives the client's memory time to settle.
-async fn hold_idle(net: &Net) -> Result<()> {
+/// Takes `count` connections through the proxy `net` goes through, each past a
+/// first exchange: the held ones if there are as many, new ones otherwise.
+/// They go back with [`give_back`].
+async fn take_held(net: &Net, count: usize) -> Result<Vec<TcpStream>> {
     let proxy = net.socks.proxy();
     let mut held = HELD.lock().await;
-    if !matches!(held.as_ref(), Some((through, _)) if *through == proxy) {
-        // Those of a deployment that is gone go first.
-        *held = None;
-        *held = Some((proxy, open_idle(net).await?));
+    match held.take() {
+        Some((through, streams)) if through == proxy && streams.len() == count => Ok(streams),
+        // Those of a deployment that is gone, or of another meter, go first.
+        _ => open_many(net, count).await,
     }
-    drop(held);
-    // Long enough for a garbage collector's next cycle, and for anything a
-    // connection's setup left behind to go: an engine of the Go SDK gives its
-    // buffers back within two seconds of going quiet.
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    Ok(())
 }
 
-/// Opens [`IDLE_CONNECTIONS`] connections, each through a first exchange so
-/// that the proxy has set up all it keeps for one.
-async fn open_idle(net: &Net) -> Result<Vec<TcpStream>> {
+async fn give_back(net: &Net, streams: Vec<TcpStream>) {
+    *HELD.lock().await = Some((net.socks.proxy(), streams));
+}
+
+/// Opens `count` connections, each through a first exchange so that the proxy
+/// has set up all it keeps for one.
+async fn open_many(net: &Net, count: usize) -> Result<Vec<TcpStream>> {
     let gate = Arc::new(tokio::sync::Semaphore::new(OPENING_AT_ONCE));
-    let mut opening = Vec::with_capacity(IDLE_CONNECTIONS);
-    for _ in 0..IDLE_CONNECTIONS {
+    let mut opening = Vec::with_capacity(count);
+    for _ in 0..count {
         let gate = Arc::clone(&gate);
-        let net = net.clone();
+        let net = *net;
         opening.push(tokio::spawn(async move {
             let _turn = gate.acquire_owned().await?;
             let mut stream = open(&net).await?;
@@ -400,15 +427,27 @@ async fn open_idle(net: &Net) -> Result<Vec<TcpStream>> {
             Ok::<_, anyhow::Error>(stream)
         }));
     }
-    let mut held = Vec::with_capacity(IDLE_CONNECTIONS);
+    let mut streams = Vec::with_capacity(count);
     for (index, stream) in opening.into_iter().enumerate() {
-        held.push(
+        streams.push(
             stream
                 .await?
-                .with_context(|| format!("opening idle connection {}", index))?,
+                .with_context(|| format!("opening connection {}", index))?,
         );
     }
-    Ok(held)
+    Ok(streams)
+}
+
+/// Makes sure [`IDLE_CONNECTIONS`] connections are held, then gives the
+/// client's memory time to settle.
+async fn hold_idle(net: &Net) -> Result<()> {
+    let streams = take_held(net, IDLE_CONNECTIONS).await?;
+    give_back(net, streams).await;
+    // Long enough for a garbage collector's next cycle, and for anything a
+    // connection's setup left behind to go: an engine of the Go SDK gives its
+    // buffers back within two seconds of going quiet.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    Ok(())
 }
 
 fn mebibytes(bytes: u64) -> f64 {
@@ -439,6 +478,117 @@ async fn connection_memory(net: Net) -> Result<Measurement> {
         name: "connection-memory",
         value: now.saturating_sub(at_start) as f64 / 1024.0 / IDLE_CONNECTIONS as f64,
         unit: "KiB",
+    })
+}
+
+/// How many connections the meters about busy connections keep busy.
+const MANY_CONNECTIONS: usize = 200;
+
+/// What each of them downloads: about 1.4 seconds of `broadband` in all.
+const MANY_FETCH: usize = 256 * 1024;
+
+/// Has every connection download [`MANY_FETCH`] at once, and returns them
+/// with when each finished, in seconds from the start.
+async fn download_on_all(streams: Vec<TcpStream>) -> Result<(Vec<TcpStream>, Vec<f64>)> {
+    let started = Instant::now();
+    let downloads: Vec<_> = streams
+        .into_iter()
+        .map(|mut stream| {
+            tokio::spawn(async move {
+                fetch(&mut stream, MANY_FETCH).await?;
+                Ok::<_, anyhow::Error>((stream, started.elapsed().as_secs_f64()))
+            })
+        })
+        .collect();
+    let mut streams = Vec::with_capacity(downloads.len());
+    let mut finished = Vec::with_capacity(downloads.len());
+    for download in downloads {
+        let (stream, at) = download.await??;
+        streams.push(stream);
+        finished.push(at);
+    }
+    finished.sort_by(f64::total_cmp);
+    Ok((streams, finished))
+}
+
+async fn many_downloads(net: Net) -> Result<Measurement> {
+    let streams = take_held(&net, MANY_CONNECTIONS).await?;
+    let (streams, finished) = download_on_all(streams).await?;
+    give_back(&net, streams).await;
+    let last = finished[finished.len() - 1];
+    eprintln!(
+        "leaf-e2e: many-downloads: first done after {:.0} ms, half after {:.0} ms, all after {:.0} ms",
+        finished[0] * 1000.0,
+        finished[finished.len() / 2] * 1000.0,
+        last * 1000.0
+    );
+    Ok(Measurement {
+        name: "many-downloads",
+        value: (MANY_CONNECTIONS * MANY_FETCH) as f64 / last / (1024.0 * 1024.0),
+        unit: "MiB/s",
+    })
+}
+
+#[cfg(unix)]
+async fn many_downloads_cpu(net: Net) -> Result<Measurement> {
+    let streams = take_held(&net, MANY_CONNECTIONS).await?;
+    let before = crate::meters::apart_cpu_seconds()?;
+    let (streams, _) = download_on_all(streams).await?;
+    let spent = (crate::meters::apart_cpu_seconds()? - before).max(f64::MIN_POSITIVE);
+    give_back(&net, streams).await;
+    Ok(Measurement {
+        name: "many-downloads-cpu",
+        value: (MANY_CONNECTIONS * MANY_FETCH) as f64 / spent / (1024.0 * 1024.0),
+        unit: "MiB/cpu-s",
+    })
+}
+
+/// How often each connection makes its exchange, and for how long.
+const MANY_LATENCY_PERIOD: Duration = Duration::from_millis(100);
+const MANY_LATENCY_ROUNDS: u32 = 50;
+
+/// Each connection makes a 64-byte exchange every period, the connections
+/// spread evenly over it, so that the proxy sees a steady stream of them.
+async fn many_latency(net: Net) -> Result<Measurement> {
+    let streams = take_held(&net, MANY_CONNECTIONS).await?;
+    let started = Instant::now();
+    let count = streams.len() as u32;
+    let exchanges: Vec<_> = streams
+        .into_iter()
+        .enumerate()
+        .map(|(index, mut stream)| {
+            let offset = MANY_LATENCY_PERIOD * index as u32 / count;
+            tokio::spawn(async move {
+                let mut times = Vec::with_capacity(MANY_LATENCY_ROUNDS as usize);
+                for round in 0..MANY_LATENCY_ROUNDS {
+                    tokio::time::sleep_until(started + offset + MANY_LATENCY_PERIOD * round).await;
+                    let at = Instant::now();
+                    fetch(&mut stream, 64).await?;
+                    times.push(millis(at.elapsed()));
+                }
+                Ok::<_, anyhow::Error>((stream, times))
+            })
+        })
+        .collect();
+    let mut streams = Vec::with_capacity(exchanges.len());
+    let mut times = Vec::new();
+    for exchange in exchanges {
+        let (stream, mine) = exchange.await??;
+        streams.push(stream);
+        times.extend(mine);
+    }
+    give_back(&net, streams).await;
+    times.sort_by(f64::total_cmp);
+    eprintln!(
+        "leaf-e2e: many-latency: median {:.1} ms, 99th percentile {:.1} ms, slowest {:.1} ms",
+        times[times.len() / 2],
+        times[times.len() * 99 / 100],
+        times[times.len() - 1]
+    );
+    Ok(Measurement {
+        name: "many-latency",
+        value: times[times.len() * 99 / 100],
+        unit: "ms",
     })
 }
 
