@@ -350,6 +350,14 @@ pub type PluginHostLogFn = unsafe extern "C" fn(*mut c_void, u32, *const c_char,
 /// the plugin from it, and a call made while the host is not waiting is
 /// harmless. A call made after `destroy_instance` has returned is still a
 /// contract violation, but the host drops it rather than acting on it.
+///
+/// More generally, an engine whose state changes outside a call from the host
+/// -- output decoded, room freed, a handshake finished on a thread of its own
+/// -- wakes the host after the change, whether it reported
+/// [`STREAM_ENGINE_STATE_BLOCKED`] or not: between its own calls and wakes, the
+/// host goes by what `poll_state` and `pull` last told it. One wake per look is
+/// enough: a change that comes before the host calls `poll_state` again is
+/// reported by that call.
 pub type PluginHostWakeFn = unsafe extern "C" fn(*mut c_void);
 
 /// The root object returned by `leaf_plugin_get_descriptor`.
@@ -479,8 +487,10 @@ pub struct StreamEnginePlugin {
     /// Reports what the engine wants next, as a bitmask of the
     /// `STREAM_ENGINE_STATE_*` flags written through the out-parameter.
     ///
-    /// The host calls this between every other operation, so it must be cheap
-    /// and must not itself advance the protocol.
+    /// The host reads it whenever it may have changed -- after another call
+    /// that can change the engine, or a wake -- and goes by what it last read
+    /// in between, so it must be cheap and must not itself advance the
+    /// protocol.
     pub poll_state: Option<unsafe extern "C" fn(*mut c_void, *mut u32) -> i32>,
     /// Hands the engine input for one side and reports how much of it was taken
     /// through `consumed`.
@@ -494,8 +504,9 @@ pub struct StreamEnginePlugin {
     ///
     /// `produced == 0` means nothing more is available right now, even if
     /// `poll_state` advertised output; the host believes the bytes over the
-    /// flag. Filling the buffer completely invites the host to call again.
-    /// `produced` must never exceed `output_cap`.
+    /// flag. Filling the buffer completely invites the host to call again, and
+    /// leaving room says there is no more until something changes. `produced`
+    /// must never exceed `output_cap`.
     pub pull: Option<unsafe extern "C" fn(*mut c_void, u32, *mut u8, usize, *mut usize) -> i32>,
     /// Tells the engine that one or both sides are finished, as a bitmask of
     /// the `STREAM_ENGINE_CLOSE_*` flags.

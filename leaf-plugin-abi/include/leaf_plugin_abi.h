@@ -199,7 +199,14 @@ typedef void (*leaf_host_log_fn)(
  * can make progress again. Callable from any thread at any time between
  * create_instance being entered and destroy_instance returning, including from
  * inside another engine call. The host never calls back into the plugin from
- * it, and a call made while the host is not waiting is harmless. */
+ * it, and a call made while the host is not waiting is harmless.
+ *
+ * More generally, an engine whose state changes outside a call from the host
+ * -- output decoded, room freed, a handshake finished on a thread of its own --
+ * wakes the host after the change, whether it reported BLOCKED or not: between
+ * its own calls and wakes, the host goes by what poll_state and pull last told
+ * it. One wake per look is enough: a change that comes before the host calls
+ * poll_state again is reported by that call. */
 typedef void (*leaf_host_wake_fn)(void* host_ctx);
 
 typedef struct {
@@ -284,8 +291,10 @@ typedef struct StreamEnginePlugin {
      * in flight. The one entry that may block, and only briefly. */
     void (*destroy_instance)(void* instance);
     /* Reports what the engine wants next as a bitmask of
-     * LEAF_STREAM_ENGINE_STATE_*. Called between every other operation, so it
-     * must be cheap and must not itself advance the protocol. */
+     * LEAF_STREAM_ENGINE_STATE_*. The host reads it whenever it may have
+     * changed -- after another call that can change the engine, or a wake --
+     * and goes by what it last read in between, so it must be cheap and must
+     * not itself advance the protocol. */
     leaf_engine_status_t (*poll_state)(
         void* instance,
         leaf_stream_state_flags_t* state_flags);
@@ -300,8 +309,9 @@ typedef struct StreamEnginePlugin {
         size_t* consumed);
     /* Writes output for one side and reports how much through `produced`. Zero
      * means nothing more is available right now, even if poll_state advertised
-     * output; filling the buffer invites the host to call again. `produced`
-     * must never exceed output_cap. */
+     * output; filling the buffer invites the host to call again, and leaving
+     * room says there is no more until something changes. `produced` must
+     * never exceed output_cap. */
     leaf_engine_status_t (*pull)(
         void* instance,
         leaf_stream_side_t side,

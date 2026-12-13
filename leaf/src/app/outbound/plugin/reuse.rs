@@ -349,6 +349,8 @@ impl EngineStream {
         let host_callbacks = host_callbacks_for(&self._instance);
         let args = engine_create_args(&engine_args, &destination, &host_callbacks);
         let rc = unsafe { reopen(self.instance, &args) };
+        self.calls += 1;
+        self.output_hints = [None; 2];
         if rc != ENGINE_STATUS_OK {
             return Err(self.stream_error("reopen", rc));
         }

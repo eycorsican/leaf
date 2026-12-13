@@ -183,6 +183,54 @@ func TestConnEngineInlineReadDecodesInPull(t *testing.T) {
 	}
 }
 
+// The end of the stream can be found by a pull that produces nothing: a TLS
+// close notify is read only when the host pulls after it arrives. The host
+// counts such a pull as no change, so the engine wakes it; without the wake it
+// went on believing the state from before and waited on a peer that keeps the
+// connection open until the client closes, as sing-box's Trojan server does.
+func TestConnEngineInlineReadWakesTheHostForTheEndOfTheStream(t *testing.T) {
+	engine, server, wire := inlineTLS(t)
+	readRecord := func() []byte {
+		var got []byte
+		buf := make([]byte, 4096)
+		_ = wire.SetReadDeadline(time.Now().Add(5 * time.Second))
+		for TLSRecordReady(got) == 0 || len(got) < TLSRecordReady(got) {
+			n, err := wire.Read(buf)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got = append(got, buf[:n]...)
+		}
+		return got
+	}
+	go func() { _, _ = server.Write([]byte("the last reply")) }()
+	if _, err := engine.Push(SideNet, readRecord()); err != nil {
+		t.Fatal(err)
+	}
+	out := make([]byte, 100)
+	if n, err := engine.Pull(SideApp, out); err != nil || string(out[:n]) != "the last reply" {
+		t.Fatalf("pulled %q, %v", out[:n], err)
+	}
+	go func() { _ = server.CloseWrite() }()
+	if _, err := engine.Push(SideNet, readRecord()); err != nil {
+		t.Fatal(err)
+	}
+	// The host looks, as it does after a push, and then pulls.
+	_ = engine.PollState()
+	if n, err := engine.Pull(SideApp, out); n != 0 || err != nil {
+		t.Fatalf("pulled %d bytes, %v; want the end alone", n, err)
+	}
+	engine.mu.Lock()
+	woken := engine.wakePending
+	engine.mu.Unlock()
+	if !woken {
+		t.Fatal("the end of the stream was found in a pull and the host was not woken")
+	}
+	if flags := engine.PollState(); !flags.Has(StatePeerClosed) {
+		t.Fatalf("state %#x, want the peer closed", uint32(flags))
+	}
+}
+
 // A connection cut off inside a record is a failure, not an end.
 func TestConnEngineInlineReadReportsBrokenInput(t *testing.T) {
 	engine, _, _ := inlineTLS(t)

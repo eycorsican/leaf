@@ -613,7 +613,12 @@ func (e *ConnEngine) readInlineLocked(output []byte) int {
 		}
 		e.readEndedLocked(err)
 		e.readDone = true
-		e.signalLocked()
+		// The host learns of a change from a call only when the call produced
+		// something; a pull that found nothing but the end of the stream -- a
+		// TLS close notify read after the last record -- would otherwise leave
+		// it believing the state from before, waiting on a peer that keeps the
+		// connection open until this side closes. So the host is woken too.
+		e.notifyLocked()
 	}
 	return total
 }

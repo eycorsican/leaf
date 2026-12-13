@@ -77,7 +77,7 @@ use std::mem::MaybeUninit;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::task::{Context, Poll};
 
@@ -120,6 +120,9 @@ struct PluginInstanceContext {
     /// registered first.
     read_waker: futures::task::AtomicWaker,
     write_waker: futures::task::AtomicWaker,
+    /// How many times the engine has woken the host: part of
+    /// [`EngineStream::state_key`].
+    wakes: AtomicU64,
 }
 
 impl PluginInstanceContext {
@@ -465,6 +468,17 @@ struct EngineStream {
     app_close_deadline: Option<Pin<Box<tokio::time::Sleep>>>,
     /// What the engine last reported.
     last_flags: u32,
+    /// How many calls that can change the engine's state the host has made:
+    /// pushes, closes, reopens and pulls that produced something. Part of
+    /// [`Self::state_key`].
+    calls: u64,
+    /// The state key when `last_flags` was read.
+    flags_at: Option<(u64, u64)>,
+    /// The state key when a pull of the application side last came back
+    /// short, which says the engine had no more.
+    app_dry_at: Option<(u64, u64)>,
+    /// What the engine suggested for each side's pulls, asked once.
+    output_hints: [Option<(usize, usize)>; 2],
     /// Leave the socket open at the end of a stream the engine can follow with
     /// another. Set for a connection that is kept; see [`reuse`].
     keep_socket_open: bool,
@@ -889,6 +903,10 @@ impl EngineStream {
             },
             app_close_deadline: None,
             last_flags: 0,
+            calls: 0,
+            flags_at: None,
+            app_dry_at: None,
+            output_hints: [None; 2],
             keep_socket_open: false,
             socket_shut: false,
         }
@@ -900,7 +918,33 @@ impl EngineStream {
         self.engine.reopen.is_some() && (flags & STREAM_ENGINE_STATE_REUSABLE) != 0
     }
 
+    /// What has happened to the engine, as far as the host can tell: the calls
+    /// it has made that can change the engine's state, and the wakes the
+    /// engine has sent. An engine's state changes only through one or the
+    /// other -- one that changes on a thread of its own wakes the host -- so
+    /// while the key stays the same, what the engine last reported and what
+    /// a pull last found still hold, and asking again would cost a call across
+    /// the boundary to learn nothing. For a plugin with a runtime of its own
+    /// that call is far from free, and a stream that moves a little at a time
+    /// made several of them for every chunk it carried.
+    ///
+    /// A pull that produces nothing counts as no change. An engine whose pull
+    /// changes its state anyway -- one reading on the host's thread that finds
+    /// the end of the stream there -- has to wake the host for it.
+    ///
+    /// The wakes are read before a call, never after: one that arrives during
+    /// it then changes the key the result is filed under. And an engine may
+    /// send only one wake per look the host takes at its state, so what a look
+    /// reports overrides what a pull found.
+    fn state_key(&self) -> (u64, u64) {
+        (self.calls, self.host_ctx.wakes.load(Ordering::Acquire))
+    }
+
     fn call_poll_state(&mut self) -> io::Result<u32> {
+        let key = self.state_key();
+        if self.flags_at == Some(key) {
+            return Ok(self.last_flags);
+        }
         let mut flags = 0u32;
         let rc = unsafe {
             (self
@@ -915,6 +959,13 @@ impl EngineStream {
             return Err(io::Error::other("stream engine entered fatal state"));
         }
         self.last_flags = flags;
+        self.flags_at = Some(key);
+        // Believed over a pull that came up short. An engine that wakes the
+        // host once per look at its state sends no wake for output that comes
+        // before the next look: this is how the host hears of it.
+        if (flags & STREAM_ENGINE_STATE_HAS_APP_OUTPUT) != 0 {
+            self.app_dry_at = None;
+        }
         Ok(flags)
     }
 
@@ -929,6 +980,7 @@ impl EngineStream {
                 &mut consumed,
             )
         };
+        self.calls += 1;
         if rc != 0 {
             return Err(self.stream_error(label, rc));
         }
@@ -970,7 +1022,13 @@ impl EngineStream {
         ))
     }
 
+    /// Asked once per side: the hints are advisory, and every engine there is
+    /// gives the same ones all its life.
     fn stream_output_hints(&mut self, side: u32) -> (usize, usize) {
+        let slot = usize::from(side == STREAM_SIDE_NET);
+        if let Some(hints) = self.output_hints[slot] {
+            return hints;
+        }
         let size = unsafe {
             (self
                 .engine
@@ -989,6 +1047,7 @@ impl EngineStream {
             )
         }
         .clamp(1, 32);
+        self.output_hints[slot] = Some((size, batch));
         (size, batch)
     }
 
@@ -1000,6 +1059,10 @@ impl EngineStream {
         label: &str,
         output: &mut [MaybeUninit<u8>],
     ) -> io::Result<usize> {
+        let key = self.state_key();
+        if side == STREAM_SIDE_APP && self.app_dry_at == Some(key) {
+            return Ok(0);
+        }
         let mut produced = 0usize;
         let rc = unsafe {
             (self.engine.pull.expect("validated stream engine pull"))(
@@ -1020,6 +1083,13 @@ impl EngineStream {
                 produced,
                 output.len()
             )));
+        }
+        if produced > 0 {
+            self.calls += 1;
+        }
+        // Short of what there was room for: the engine has no more for now.
+        if side == STREAM_SIDE_APP && produced < output.len() {
+            self.app_dry_at = Some((self.calls, key.1));
         }
         Ok(produced)
     }
@@ -1096,6 +1166,7 @@ impl EngineStream {
         let rc = unsafe {
             (self.engine.close.expect("validated stream engine close"))(self.instance, flags)
         };
+        self.calls += 1;
         if rc != 0 {
             return Err(self.stream_error("close", rc));
         }
@@ -3725,6 +3796,7 @@ fn build_engine_create_args(
         plugin: metadata.name.clone(),
         read_waker: futures::task::AtomicWaker::new(),
         write_waker: futures::task::AtomicWaker::new(),
+        wakes: AtomicU64::new(0),
     });
     let host_callbacks = Box::new(host_callbacks_for(&log_context));
     let create_args = engine_create_args(&engine_args, &destination, &host_callbacks);
@@ -3778,6 +3850,8 @@ unsafe extern "C" fn host_wake_callback(host_ctx: *mut c_void) {
         let Some(ctx) = plugin_instance_context(host_ctx) else {
             return;
         };
+        // Counted before the wakers fire, so that the poll they cause sees it.
+        ctx.wakes.fetch_add(1, Ordering::Release);
         ctx.read_waker.wake();
         ctx.write_waker.wake();
     })
@@ -4002,6 +4076,35 @@ mod tests {
         app_closed: bool,
         /// Every byte the peer has sent so far.
         net_in_total: usize,
+        /// Output decoded on a thread of the engine's own, woken for the way
+        /// the engines of the Go SDK do it; see [`OwnThread`].
+        own_thread: Option<OwnThread>,
+    }
+
+    /// Output an engine decodes on a thread of its own, and the wakes it sends
+    /// for it: one per look the host takes at its state, so that output coming
+    /// before the next look sends none.
+    #[derive(Default)]
+    struct OwnThread {
+        /// The host to wake.
+        host_ctx: usize,
+        /// Woken since the host last looked.
+        woken: bool,
+        /// Decoded just after the next look.
+        after_look: Option<Vec<u8>>,
+        /// Decoded just after the next pull of the application side that
+        /// produces something.
+        after_pull: Option<Vec<u8>>,
+    }
+
+    impl OwnThread {
+        fn decoded(&mut self, app_out: &mut Vec<u8>, bytes: Vec<u8>) {
+            app_out.extend_from_slice(&bytes);
+            if !self.woken {
+                self.woken = true;
+                unsafe { host_wake_callback(self.host_ctx as *mut std::ffi::c_void) };
+            }
+        }
     }
 
     /// When an engine holding the application's input lets it go.
@@ -4050,6 +4153,7 @@ mod tests {
                 plugin: "mock".to_string(),
                 read_waker: futures::task::AtomicWaker::new(),
                 write_waker: futures::task::AtomicWaker::new(),
+                wakes: AtomicU64::new(0),
             });
             let host_ctx = log_context.host_ctx();
             let engine_stream = EngineStream::new(
@@ -4069,8 +4173,11 @@ mod tests {
         instance: *mut std::ffi::c_void,
         state_flags: *mut u32,
     ) -> i32 {
-        let engine = &*(instance as *const MockEngine);
+        let engine = &mut *(instance as *mut MockEngine);
         let mut flags = STREAM_ENGINE_STATE_ESTABLISHED;
+        if let Some(own) = engine.own_thread.as_mut() {
+            own.woken = false;
+        }
         if (!engine.net_out.is_empty() && engine.net_out_ready())
             || (!engine.held.is_empty() && engine.released())
         {
@@ -4103,6 +4210,11 @@ mod tests {
             }
         }
         *state_flags = flags;
+        if let Some(own) = engine.own_thread.as_mut() {
+            if let Some(bytes) = own.after_look.take() {
+                own.decoded(&mut engine.app_out, bytes);
+            }
+        }
         ENGINE_STATUS_OK
     }
 
@@ -4232,6 +4344,13 @@ mod tests {
         } else {
             take
         };
+        if side == STREAM_SIDE_APP && take > 0 {
+            if let Some(own) = engine.own_thread.as_mut() {
+                if let Some(bytes) = own.after_pull.take() {
+                    own.decoded(&mut engine.app_out, bytes);
+                }
+            }
+        }
         ENGINE_STATUS_OK
     }
 
@@ -4339,6 +4458,47 @@ mod tests {
             let mut got = vec![0u8; b"pending-for-the-app".len()];
             stream.read_exact(&mut got).await.unwrap();
             assert_eq!(got, b"pending-for-the-app".to_vec());
+
+            drop(stream);
+            unsafe { drop(Box::from_raw(instance)) };
+        });
+    }
+
+    /// Output an engine decodes on a thread of its own must reach the
+    /// application even when the engine sends no wake for it.
+    ///
+    /// The engines of the Go SDK wake the host once per look it takes at their
+    /// state. Here the first output comes just after a look, with a wake, and
+    /// is pulled; more comes while that wake is still the last one, so it sends
+    /// none, and the next look is the only sign of it. A pull skipped because
+    /// nothing had happened since the last one came up short left it in the
+    /// engine, and a stream with nothing more on the wire stopped there.
+    #[test]
+    fn output_the_engine_reports_is_pulled_without_a_wake() {
+        block_on(async move {
+            let (near, _far) = tokio::io::duplex(4096);
+            let engine = MockEngine {
+                own_thread: Some(OwnThread {
+                    after_look: Some(b"first".to_vec()),
+                    after_pull: Some(b"second".to_vec()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let (mut stream, instance, host_ctx) = engine.into_stream(Box::new(near) as AnyStream);
+            unsafe { (*instance).own_thread.as_mut().unwrap().host_ctx = host_ctx as usize };
+
+            let mut got = Vec::new();
+            let mut buf = [0u8; 64];
+            while got.len() < b"firstsecond".len() {
+                let n =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut buf))
+                        .await
+                        .expect("output the engine reported was never pulled")
+                        .unwrap();
+                got.extend_from_slice(&buf[..n]);
+            }
+            assert_eq!(got, b"firstsecond");
 
             drop(stream);
             unsafe { drop(Box::from_raw(instance)) };
@@ -5085,6 +5245,7 @@ mod tests {
             plugin: "mock".to_string(),
             read_waker: futures::task::AtomicWaker::new(),
             write_waker: futures::task::AtomicWaker::new(),
+            wakes: AtomicU64::new(0),
         });
         let host_ctx = handle.host_ctx();
         assert!(plugin_instance_context(host_ctx).is_some());
@@ -5099,6 +5260,7 @@ mod tests {
             plugin: "mock".to_string(),
             read_waker: futures::task::AtomicWaker::new(),
             write_waker: futures::task::AtomicWaker::new(),
+            wakes: AtomicU64::new(0),
         });
         assert_ne!(later.host_ctx(), host_ctx);
         unsafe { host_wake_callback(host_ctx) };
@@ -5125,6 +5287,7 @@ mod tests {
             plugin: "mock".to_string(),
             read_waker: futures::task::AtomicWaker::new(),
             write_waker: futures::task::AtomicWaker::new(),
+            wakes: AtomicU64::new(0),
         });
 
         let mut target = "a".repeat(MAX_PLUGIN_LOG_TARGET_LEN - 1).into_bytes();
