@@ -692,7 +692,30 @@ fn build_upstream(
 }
 
 fn cargo() -> Command {
-    Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+    let mut cmd = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+    // What cargo set for this test process describes leaf-e2e, not the build
+    // asked for here. Build scripts watch some of it -- ring's watches OUT_DIR
+    // and CARGO_PKG_VERSION_MAJOR -- so passing it on made every fixture build
+    // and the next `cargo test` invalidate each other, and rebuild leaf and
+    // its TLS stack every time.
+    for (key, _) in std::env::vars_os() {
+        let Some(key) = key.to_str() else { continue };
+        if key.starts_with("CARGO_PKG_")
+            || key.starts_with("CARGO_MANIFEST_")
+            || key.starts_with("CARGO_BIN_")
+            || matches!(
+                key,
+                "OUT_DIR"
+                    | "CARGO_CRATE_NAME"
+                    | "CARGO_PRIMARY_PACKAGE"
+                    | "CARGO_TARGET_TMPDIR"
+                    | "CARGO_RUSTC_CURRENT_DIR"
+            )
+        {
+            cmd.env_remove(key);
+        }
+    }
+    cmd
 }
 
 /// Builds a cargo fixture and returns the file cargo says it produced.
