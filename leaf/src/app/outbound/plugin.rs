@@ -1627,6 +1627,17 @@ impl AsyncRead for EngineStream {
                 return Poll::Ready(Ok(()));
             }
 
+            // The peer ended the stream inside the protocol, as a TLS close
+            // notify does, and may keep the connection open until this side
+            // closes it: sing-box's Trojan server ends every stream that way.
+            // With the engine's output all taken, that is the end of the
+            // stream, as PEER_CLOSED promises. Waiting for the socket instead
+            // left a client that reuses connections sending its next request
+            // into a stream nobody would answer.
+            if (flags & STREAM_ENGINE_STATE_PEER_CLOSED) != 0 {
+                return Poll::Ready(Ok(()));
+            }
+
             // Nothing decoded and nothing left to decode, so read from the
             // peer -- even while the engine's own output is stuck behind a full
             // socket. Reading is what produces the bytes the caller is waiting
@@ -4079,6 +4090,19 @@ mod tests {
         /// Output decoded on a thread of the engine's own, woken for the way
         /// the engines of the Go SDK do it; see [`OwnThread`].
         own_thread: Option<OwnThread>,
+        /// Network input that ends the stream inside the protocol, as a TLS
+        /// close notify does: the engine reports `PEER_CLOSED` once it has seen
+        /// it, while the connection itself stays open.
+        end_of_stream: Option<Vec<u8>>,
+        peer_closed: bool,
+        /// Find the end of the stream only in the first pull after the output
+        /// before it is taken, reporting output until then, as an engine that
+        /// reads on the host's thread does when the end comes with the last
+        /// record.
+        end_found_on_pull: bool,
+        end_pending: bool,
+        /// The host to wake, for `end_found_on_pull`.
+        host_ctx: usize,
     }
 
     /// Output an engine decodes on a thread of its own, and the wakes it sends
@@ -4184,6 +4208,12 @@ mod tests {
             flags |= STREAM_ENGINE_STATE_HAS_NET_OUTPUT;
         }
         if !engine.app_out.is_empty() {
+            flags |= STREAM_ENGINE_STATE_HAS_APP_OUTPUT;
+        }
+        if engine.peer_closed {
+            flags |= STREAM_ENGINE_STATE_PEER_CLOSED;
+        }
+        if engine.end_pending {
             flags |= STREAM_ENGINE_STATE_HAS_APP_OUTPUT;
         }
         if engine.app_close_pending() {
@@ -4304,7 +4334,24 @@ mod tests {
             STREAM_SIDE_NET => {
                 engine.got_net_input = true;
                 engine.net_in_total += input.len();
-                engine.app_out.extend_from_slice(input);
+                let end = engine.end_of_stream.as_deref().and_then(|marker| {
+                    input
+                        .windows(marker.len())
+                        .position(|w| w == marker)
+                        .map(|at| (at, marker.len()))
+                });
+                match end {
+                    Some((at, _)) if !engine.peer_closed && !engine.end_pending => {
+                        engine.app_out.extend_from_slice(&input[..at]);
+                        if engine.end_found_on_pull {
+                            engine.end_pending = true;
+                        } else {
+                            engine.peer_closed = true;
+                        }
+                    }
+                    _ if engine.peer_closed => {}
+                    _ => engine.app_out.extend_from_slice(input),
+                }
                 *consumed = input.len();
             }
             _ => return ENGINE_STATUS_INVALID_ARGUMENT,
@@ -4338,6 +4385,12 @@ mod tests {
             std::slice::from_raw_parts_mut(output, output_cap)[..take]
                 .copy_from_slice(&source[..take]);
             source.drain(..take);
+        } else if side == STREAM_SIDE_APP && engine.end_pending {
+            // A change in a pull that produced nothing, so a wake, as the
+            // host's state key requires.
+            engine.end_pending = false;
+            engine.peer_closed = true;
+            host_wake_callback(engine.host_ctx as *mut std::ffi::c_void);
         }
         *produced = if engine.overreport_produced {
             output_cap + 1
@@ -4423,6 +4476,82 @@ mod tests {
             unsafe { drop(Box::from_raw(instance)) };
 
             assert_eq!(reader.await.unwrap(), expected);
+        });
+    }
+
+    /// A peer can end its stream inside the protocol and leave the connection
+    /// open: a TLS close notify does, and sing-box's Trojan server ends every
+    /// stream that way, waiting for the client to close. The engine reports
+    /// `PEER_CLOSED`, and the application has to see the end of the stream
+    /// once what came before it is read. Before, the host waited for the
+    /// socket to end, and a client that reuses connections sent its next
+    /// request into a stream nobody would answer.
+    #[test]
+    fn read_ends_when_the_engine_reports_the_peer_closed_with_the_connection_open() {
+        block_on(async move {
+            let (near, far) = tokio::io::duplex(4096);
+            let engine = MockEngine {
+                end_of_stream: Some(b"<end>".to_vec()),
+                ..Default::default()
+            };
+            let (mut stream, instance, _host_ctx) = engine.into_stream(Box::new(near) as AnyStream);
+
+            let mut far = far;
+            far.write_all(b"the last reply<end>").await.unwrap();
+            far.flush().await.unwrap();
+
+            let mut got = Vec::new();
+            tokio::time::timeout(std::time::Duration::from_secs(5), stream.read_to_end(&mut got))
+                .await
+                .expect("the end of the stream never reached the application")
+                .unwrap();
+            assert_eq!(got, b"the last reply".to_vec());
+
+            // The sending side is still the application's.
+            stream.write_all(b"after").await.unwrap();
+            stream.flush().await.unwrap();
+            let mut sent = [0u8; 5];
+            far.read_exact(&mut sent).await.unwrap();
+            assert_eq!(&sent, b"after");
+
+            drop(far);
+            drop(stream);
+            unsafe { drop(Box::from_raw(instance)) };
+        });
+    }
+
+    /// The end of the stream can turn up in a pull that returns nothing: an
+    /// engine that reads on the host's thread reports output it has not tried
+    /// to read yet, and a TLS close notify that came with the last record is
+    /// only read then. Such a pull counts as no change, so the engine wakes
+    /// the host for it, and the host has to look again then rather than wait
+    /// on a socket the peer keeps open.
+    #[test]
+    fn read_ends_when_the_end_of_stream_is_found_by_a_pull_that_returns_nothing() {
+        block_on(async move {
+            let (near, far) = tokio::io::duplex(4096);
+            let engine = MockEngine {
+                end_of_stream: Some(b"<end>".to_vec()),
+                end_found_on_pull: true,
+                ..Default::default()
+            };
+            let (mut stream, instance, host_ctx) = engine.into_stream(Box::new(near) as AnyStream);
+            unsafe { (*instance).host_ctx = host_ctx as usize };
+
+            let mut far = far;
+            far.write_all(b"the last reply<end>").await.unwrap();
+            far.flush().await.unwrap();
+
+            let mut got = Vec::new();
+            tokio::time::timeout(std::time::Duration::from_secs(5), stream.read_to_end(&mut got))
+                .await
+                .expect("the end of the stream never reached the application")
+                .unwrap();
+            assert_eq!(got, b"the last reply".to_vec());
+
+            drop(far);
+            drop(stream);
+            unsafe { drop(Box::from_raw(instance)) };
         });
     }
 
