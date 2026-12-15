@@ -1325,3 +1325,62 @@ func TestConnEngineReopenIsRefusedUnlessReusable(t *testing.T) {
 		t.Fatal("reopened on a connection that is gone")
 	}
 }
+
+// endlessConn hands out bytes as fast as it is read, counting them, as a peer
+// sending faster than the application reads does.
+type endlessConn struct {
+	net.Conn
+	read   atomic.Int64
+	closed atomic.Bool
+}
+
+func (c *endlessConn) Read(p []byte) (int, error) {
+	if c.closed.Load() {
+		return 0, net.ErrClosed
+	}
+	c.read.Add(int64(len(p)))
+	return len(p), nil
+}
+
+func (c *endlessConn) Close() error {
+	c.closed.Store(true)
+	return c.Conn.Close()
+}
+
+func TestConnEngineStopsReadingWhileTheHostLeavesItsOutput(t *testing.T) {
+	const chunk, limit = 1024, 8 * 1024
+	conn := &endlessConn{}
+	engine, err := NewConnEngine(ConnEngineConfig{
+		Wrap: func(inner net.Conn) (net.Conn, error) {
+			conn.Conn = inner
+			return conn, nil
+		},
+		ReadChunk:           chunk,
+		MaxPendingAppOutput: limit,
+	})
+	if err != nil {
+		t.Fatalf("NewConnEngine failed: %v", err)
+	}
+	defer engine.Destroy()
+
+	waitState(t, engine, "no output arrived", func(f StateFlags) bool { return f.Has(StateHasAppOutput) })
+	time.Sleep(100 * time.Millisecond)
+	// The loop stops at the limit, having read at most one chunk past it.
+	held := conn.read.Load()
+	if held > limit+chunk {
+		t.Fatalf("the engine read %d bytes the host has not taken; want at most %d", held, limit+chunk)
+	}
+
+	// Taking output lets it read on.
+	out := make([]byte, limit)
+	if n, err := engine.Pull(SideApp, out); n != limit || err != nil {
+		t.Fatalf("pull(app) = %d, %v; want %d", n, err, limit)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for conn.read.Load() <= held {
+		if time.Now().After(deadline) {
+			t.Fatal("the read loop did not resume once the host took its output")
+		}
+		time.Sleep(drivePeriod)
+	}
+}

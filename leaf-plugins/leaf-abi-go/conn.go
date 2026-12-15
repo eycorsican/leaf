@@ -40,6 +40,7 @@ type ConnEngine struct {
 	inlineMax  int
 	inlineRead *InlineRead
 	maxNetIn   int
+	maxAppOut  int
 
 	appHint   int
 	netHint   int
@@ -55,6 +56,9 @@ type ConnEngine struct {
 	closedNetIn   bool
 	peerClosed    bool
 	readDone      bool
+	// readLoopFull is set while the read loop waits for the host to take
+	// output before it reads more.
+	readLoopFull bool
 	// writeDone is set once the write loop has carried out the application's
 	// close: everything it wrote, then the protocol's end of stream.
 	writeDone       bool
@@ -188,6 +192,14 @@ type ConnEngineConfig struct {
 	// 32 KiB on iOS.
 	MaxPendingNetInput int
 
+	// MaxPendingAppOutput is how much decoded output the read loop gets ahead
+	// of the host before it stops reading the wrapped conn until the host
+	// takes some. Past it, the bytes are better left where they were -- in
+	// the wrapped conn's own buffers and, behind them, the socket's -- than
+	// copied into memory the engine holds for a reader that is not keeping
+	// up. Defaults to 128 KiB, and to 32 KiB on iOS.
+	MaxPendingAppOutput int
+
 	// AppOutputSize, NetOutputSize and OutputBatch are the hints the engine
 	// gives the host. Zero means the SDK's default.
 	AppOutputSize int
@@ -260,6 +272,14 @@ func defaultMaxPendingNet() int {
 	return 128 * 1024
 }
 
+// defaultMaxPendingAppOut is small on iOS for the same reason.
+func defaultMaxPendingAppOut() int {
+	if runtime.GOOS == "ios" {
+		return 32 * 1024
+	}
+	return 128 * 1024
+}
+
 // NewConnEngine builds a ConnEngine and starts the goroutines that drive it.
 //
 // The returned engine is a StreamEngine; the caller hands it straight back from
@@ -283,6 +303,7 @@ func NewConnEngine(cfg ConnEngineConfig) (*ConnEngine, error) {
 		inlineMax:  cfg.InlineWriteMax,
 		inlineRead: cfg.InlineRead,
 		maxNetIn:   cfg.MaxPendingNetInput,
+		maxAppOut:  cfg.MaxPendingAppOutput,
 		appHint:    cfg.AppOutputSize,
 		netHint:    cfg.NetOutputSize,
 		batchHint:  cfg.OutputBatch,
@@ -295,6 +316,9 @@ func NewConnEngine(cfg ConnEngineConfig) (*ConnEngine, error) {
 	}
 	if e.maxNetIn <= 0 {
 		e.maxNetIn = defaultMaxPendingNet()
+	}
+	if e.maxAppOut <= 0 {
+		e.maxAppOut = defaultMaxPendingAppOut()
 	}
 	if e.appHint <= 0 {
 		e.appHint = defaultAppOutputSize
@@ -520,7 +544,7 @@ func (e *ConnEngine) Push(side Side, input []byte) (int, error) {
 		return n, nil
 	case SideNet:
 		if len(input) > 0 {
-			_, _ = e.netIn.Write(input)
+			e.pushNetInLocked(input)
 			e.mayRead = true
 			e.wakeReadersLocked()
 		}
@@ -658,6 +682,13 @@ func (e *ConnEngine) Pull(side Side, output []byte) (int, error) {
 		return 0, &Error{Status: StatusPluginFailure, Message: e.fatal.Error()}
 	}
 	n, _ := source.Read(output)
+	if side == SideApp && e.readLoopFull && e.appOut.Len() <= e.maxAppOut/2 {
+		// Not before half of it has gone: woken for every chunk the host
+		// takes, the loop would read one and stop again, and a transfer would
+		// go at the pace of the hand-offs between them. The host is in a
+		// call and reads the state again; only the read loop needs waking.
+		e.signalLocked()
+	}
 	return n, nil
 }
 
@@ -925,10 +956,21 @@ func (e *ConnEngine) readLoop() {
 				e.startInlineReadingLocked()
 			}
 			e.wakeHostLocked()
-			e.mu.Unlock()
 			if inline {
+				e.mu.Unlock()
 				return
 			}
+			// The host is not taking output as fast as the loop decodes it.
+			// Reading on would only move the backlog out of the wrapped
+			// conn's buffers and the socket's into the engine's.
+			if e.appOut.Len() >= e.maxAppOut {
+				for e.appOut.Len() > e.maxAppOut/2 && !e.transportClosed && e.fatal == nil {
+					e.readLoopFull = true
+					e.cond.Wait()
+				}
+			}
+			e.readLoopFull = false
+			e.mu.Unlock()
 		}
 		if err != nil {
 			e.mu.Lock()
@@ -991,6 +1033,7 @@ func (c *memConn) Read(p []byte) (int, error) {
 	}
 	if e.netIn.Len() > 0 {
 		n, err := e.netIn.Read(p)
+		e.netInTakenLocked()
 		// The host was told to wait for this, so it has to be told again even
 		// though nothing was produced yet.
 		if e.netInAwaited && (e.closedNetIn || e.netIn.Len() < e.maxNetIn) {

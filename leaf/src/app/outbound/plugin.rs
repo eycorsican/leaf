@@ -69,6 +69,7 @@
 //! The ABI itself, and the contract both sides have to keep, is documented in
 //! the `leaf_plugin_abi` crate.
 
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::{c_char, c_void, CStr, OsStr};
 use std::fmt;
@@ -452,9 +453,6 @@ struct EngineStream {
     read_decoded: BytesMut,
     /// Encoded bytes waiting to be written to the socket.
     write_pending: BytesMut,
-    /// What a read from the socket goes into. Kept while reads find data, and
-    /// given back when one has to wait.
-    net_scratch: Vec<u8>,
     app_close_sent: bool,
     net_close_sent: bool,
     /// Set while `poll_shutdown` waits on an engine that reported
@@ -549,6 +547,41 @@ const READ_CHUNK: usize = if cfg!(target_os = "ios") {
 
 /// How much to read from the socket in one go for a stream engine.
 const NET_READ_CHUNK: usize = READ_CHUNK;
+
+thread_local! {
+    /// Buffers for reading the socket, kept by the thread rather than by each
+    /// stream. A read hands the engine what arrived before it returns, and
+    /// keeps what the engine did not take in a buffer of the stream's own, so
+    /// the scratch is free again as soon as the read is done. A stream that
+    /// kept one of its own would hold it for as long as data kept arriving,
+    /// on every busy connection of a client with many. One stream's read can
+    /// be another's -- a chain reads through the stream below it -- so there
+    /// is one buffer for each level a read is nested in.
+    static NET_SCRATCH: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The most read buffers a thread keeps: a chain this deep or deeper.
+const MAX_SPARE_NET_SCRATCH: usize = 4;
+
+fn take_net_scratch() -> Vec<u8> {
+    let mut scratch = NET_SCRATCH
+        .try_with(|spare| spare.borrow_mut().pop())
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    scratch.reserve_exact(NET_READ_CHUNK);
+    scratch
+}
+
+fn give_net_scratch(mut scratch: Vec<u8>) {
+    scratch.clear();
+    let _ = NET_SCRATCH.try_with(|spare| {
+        let mut spare = spare.borrow_mut();
+        if spare.len() < MAX_SPARE_NET_SCRATCH {
+            spare.push(scratch);
+        }
+    });
+}
 
 /// How much decoded output to hold for a reader that is not keeping up before
 /// declaring the engine stalled. Only reached by an engine that refuses
@@ -893,7 +926,6 @@ impl EngineStream {
             read_encoded: BytesMut::new(),
             read_decoded: BytesMut::new(),
             write_pending: BytesMut::new(),
-            net_scratch: Vec::new(),
             app_close_sent: false,
             net_close_sent: false,
             app_close_waiting: false,
@@ -1269,48 +1301,41 @@ impl EngineStream {
     /// does not take in `read_encoded`. Returns how much was read; `Ok(0)` means
     /// the peer closed.
     fn poll_read_net(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
+        let mut scratch = take_net_scratch();
         let filled = {
-            let Self {
-                stream,
-                net_scratch,
-                ..
-            } = self;
-            // Taken for the read and given back when there is nothing to
-            // read, so that an idle connection holds none; not zeroed, since
-            // the read fills what it reports.
-            net_scratch.clear();
-            net_scratch.reserve_exact(NET_READ_CHUNK);
-            let mut scratch =
-                ReadBuf::uninit(&mut net_scratch.spare_capacity_mut()[..NET_READ_CHUNK]);
-            match Pin::new(stream).poll_read(cx, &mut scratch) {
-                Poll::Ready(result) => result?,
+            // Not zeroed, since the read fills what it reports.
+            let mut read = ReadBuf::uninit(&mut scratch.spare_capacity_mut()[..NET_READ_CHUNK]);
+            match Pin::new(&mut self.stream).poll_read(cx, &mut read) {
+                Poll::Ready(Ok(())) => read.filled().len(),
+                Poll::Ready(Err(err)) => {
+                    give_net_scratch(scratch);
+                    return Poll::Ready(Err(err));
+                }
                 Poll::Pending => {
-                    *net_scratch = Vec::new();
+                    give_net_scratch(scratch);
                     return Poll::Pending;
                 }
             }
-            let filled = scratch.filled().len();
-            // Safety: the read initialized the first `filled` bytes of the
-            // spare capacity, which is what `filled` covers.
-            unsafe { net_scratch.set_len(filled) };
-            filled
         };
+        // Safety: the read initialized the first `filled` bytes of the spare
+        // capacity, which is what `filled` covers.
+        unsafe { scratch.set_len(filled) };
+        let mut result = Ok(());
         if filled > 0 {
-            let scratch = std::mem::take(&mut self.net_scratch);
             // Straight from the buffer it was read into, unless older bytes
             // have to go first.
             let consumed = if self.read_encoded.is_empty() {
-                self.push_net_input(&scratch[..filled])
+                self.push_net_input(&scratch)
             } else {
                 Ok(0)
             };
-            if let Ok(consumed) = consumed {
-                self.read_encoded
-                    .extend_from_slice(&scratch[consumed..filled]);
+            match consumed {
+                Ok(consumed) => self.read_encoded.extend_from_slice(&scratch[consumed..]),
+                Err(err) => result = Err(err),
             }
-            self.net_scratch = scratch;
-            consumed?;
         }
+        give_net_scratch(scratch);
+        result?;
         Poll::Ready(Ok(filled))
     }
 

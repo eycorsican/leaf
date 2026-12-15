@@ -29,9 +29,6 @@ use super::*;
 /// connection is given up instead.
 const FINISH_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// The socket read buffer of a connection nobody is using. A keepalive fits.
-const IDLE_READ_CHUNK: usize = 2 * 1024;
-
 type Slot = Arc<Mutex<Option<Box<EngineStream>>>>;
 
 struct Kept {
@@ -332,7 +329,6 @@ impl EngineStream {
     }
 
     fn shrink_for_idling(&mut self) {
-        self.net_scratch = vec![0u8; IDLE_READ_CHUNK];
         self.read_decoded = BytesMut::new();
     }
 
@@ -358,7 +354,6 @@ impl EngineStream {
         self.app_close_waiting = false;
         self.app_close_deadline = None;
         self.read_decoded.clear();
-        self.net_scratch = Vec::new();
         // Says whether the engine failed at once, and replaces the flags the
         // last stream left behind.
         let flags = self.call_poll_state()?;
