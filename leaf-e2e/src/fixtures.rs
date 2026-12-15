@@ -343,6 +343,11 @@ impl Fixture {
         )
     }
 
+    /// A Go `c-shared` library, with a Go runtime of its own.
+    pub fn is_go(self) -> bool {
+        matches!(self.kind(), Kind::GoCShared { .. })
+    }
+
     /// Resolves the fixture inside a case child process.
     pub fn path(self) -> Result<PathBuf> {
         let key = self.env_key();
@@ -448,7 +453,10 @@ impl Fixture {
                     .env("CGO_ENABLED", "1")
                     .arg("build")
                     .arg("-buildmode=c-shared")
-                    .arg(format!("-tags={}", tags))
+                    // Every Go plugin this suite builds carries the SDK's
+                    // test-only `leafabi_debug_stats`, which the stress cases
+                    // read; see `crate::gostats`. Nothing that ships sets it.
+                    .arg(format!("-tags={}", go_tags(tags)))
                     .arg("-o")
                     .arg(&out)
                     .arg(".");
@@ -885,5 +893,15 @@ fn exe_file_name(stem: &str) -> String {
         format!("{}.exe", stem)
     } else {
         stem.to_string()
+    }
+}
+
+/// A Go fixture's build tags, with the one that adds the SDK's test-only
+/// counters.
+fn go_tags(tags: &str) -> String {
+    if tags.is_empty() {
+        "leafabi_debug".to_string()
+    } else {
+        format!("{},leafabi_debug", tags)
     }
 }

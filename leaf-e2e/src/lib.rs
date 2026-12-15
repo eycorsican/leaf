@@ -27,6 +27,7 @@ pub mod differential;
 pub mod fixtures;
 pub mod flow;
 pub mod framing;
+pub mod gostats;
 pub mod link;
 pub mod load;
 pub mod logs;

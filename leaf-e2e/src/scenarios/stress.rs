@@ -30,6 +30,7 @@ use crate::client::{Socks5, Target};
 use crate::conformance;
 use crate::differential::Net;
 use crate::fixtures::Fixture;
+use crate::gostats;
 use crate::load::{Churn, Load, Payload};
 use crate::node::{cfg, Node, ENV_LOG_LEVEL};
 use crate::scenario::{boxed, Scenario, Tag};
@@ -169,11 +170,26 @@ async fn run(group: matrix::Group, drive: Drive) -> Result<()> {
         .deploy()
         .await
         .context("starting the plugin topology")?;
+    gostats::watch(&group.fixtures())?;
+    let before = gostats::sample()?;
     (drive.run)(deployment.net())
         .await
         .context("the plugin topology failed this load")?;
-    deployment.shutdown().await
+    deployment.shutdown().await?;
+    // The host's checks end at the boundary; a Go plugin's goroutines and heap
+    // are its runtime's. See `crate::gostats`.
+    if let Some(before) = before {
+        let after = gostats::wait_for_baseline(before, GO_SETTLE).await?;
+        eprintln!(
+            "leaf-e2e: stress: Go plugins held {} before the load and {} after it",
+            before, after
+        );
+    }
+    Ok(())
 }
+
+/// How long a Go plugin's goroutines get to end once its connections are gone.
+const GO_SETTLE: Duration = Duration::from_secs(10);
 
 /// Many connections, all busy, all at once.
 ///
@@ -279,6 +295,7 @@ async fn backpressure(net: Net) -> Result<()> {
         .context("before the pause")?;
 
     let growth = alloc::Growth::start();
+    let go_before = gostats::sample()?;
     tokio::time::sleep(PAUSE).await;
     let growth = growth.finish();
     ensure!(
@@ -287,6 +304,23 @@ async fn backpressure(net: Net) -> Result<()> {
         PAUSE,
         growth
     );
+    // A Go plugin's reader goroutine draining the socket would fill Go's heap,
+    // which the allocator above never sees.
+    if let (Some(go_before), Some(go_after)) = (go_before, gostats::sample()?) {
+        let grown = go_after.heap.saturating_sub(go_before.heap);
+        ensure!(
+            grown <= HELD,
+            "a reader that stopped for {:?} left the Go plugins holding {:.1} MiB more ({} before, {} after)",
+            PAUSE,
+            grown as f64 / (1024.0 * 1024.0),
+            go_before,
+            go_after
+        );
+        eprintln!(
+            "leaf-e2e: stress/backpressure: Go heap grew {:.1} MiB while paused",
+            grown as f64 / (1024.0 * 1024.0)
+        );
+    }
 
     read_verified(&mut stream, &block, &mut offset, AFTER)
         .await
